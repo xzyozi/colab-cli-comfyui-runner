@@ -43,15 +43,45 @@ if [[ ! -d "/content/drive/MyDrive" ]]; then
   exit 2
 fi
 
-if [[ ! -d "${DRIVE_BASE}" ]]; then
+wait_for_drive_path() {
+  local target_path="$1"
+  local kind="$2"
+  local max_wait_sec=60
+  local elapsed=0
+  local parent_dir
+  parent_dir="$(dirname "${target_path}")"
+
+  while (( elapsed < max_wait_sec )); do
+    if [[ "${kind}" == "dir" && -d "${target_path}" ]]; then
+      return 0
+    fi
+    if [[ "${kind}" == "any" && -e "${target_path}" ]]; then
+      return 0
+    fi
+    ls -la "${parent_dir}" >/dev/null 2>&1 || true
+    sleep 5
+    elapsed=$((elapsed + 5))
+  done
+
+  if [[ "${kind}" == "dir" && -d "${target_path}" ]]; then
+    return 0
+  fi
+  if [[ "${kind}" == "any" && -e "${target_path}" ]]; then
+    return 0
+  fi
+  return 1
+}
+
+if ! wait_for_drive_path "${DRIVE_BASE}" "dir"; then
   echo "Drive root directory not found: ${DRIVE_BASE}" >&2
   exit 2
 fi
 
 if [[ -n "${ASSETS_FILE}" && -f "${ASSETS_FILE}" ]]; then
   while IFS= read -r rel_asset || [[ -n "${rel_asset}" ]]; do
+    rel_asset="${rel_asset%$'\r'}"
     [[ -z "${rel_asset}" || "${rel_asset}" =~ ^# ]] && continue
-    if [[ ! -e "${DRIVE_BASE}/${rel_asset}" ]]; then
+    if ! wait_for_drive_path "${DRIVE_BASE}/${rel_asset}" "any"; then
       echo "Required Drive asset missing: ${DRIVE_BASE}/${rel_asset}" >&2
       exit 2
     fi
@@ -67,8 +97,11 @@ if ! command -v comfy >/dev/null 2>&1; then
 fi
 
 if [[ ! -d "${COMFY_DIR}" ]]; then
-  comfy --skip-prompt --workspace="${COMFY_DIR}" install --nvidia --fast-deps || \
+  if ! comfy --skip-prompt --workspace="${COMFY_DIR}" install --nvidia --fast-deps; then
+    rm -rf "${COMFY_DIR}"
     git clone --depth 1 https://github.com/Comfy-Org/ComfyUI.git "${COMFY_DIR}"
+    uv pip install --system -q -r "${COMFY_DIR}/requirements.txt"
+  fi
 fi
 
 # モデル固有の追加 Python 依存適用（workflows/<model_name>/requirements.txt）
