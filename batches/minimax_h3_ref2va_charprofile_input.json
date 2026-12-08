@@ -7,18 +7,22 @@
   "jobs": [
     {
       "job_id": "ref2va_charprofile_001",
-      "prompt": "subject_definitions:\n<Subject 1> is the woman shown in <Picture 1>, wearing the exact outfit and standing in the exact environment from <Picture 1>. Her facial identity across front, 45-degree, and side profile angles strictly matches <Picture 2>, <Picture 3>, and <Picture 4>, and her full-body silhouette and proportions match <Picture 5>.\n\nsummary:\nVertical 9:16 medium full shot starting smoothly from <Picture 1>. <Subject 1> turns her head gracefully and moves naturally with soft breathing, blinking, and fluid hair/fabric motion while preserving her consistent multi-angle facial identity (<Picture 2>, <Picture 3>, <Picture 4>) and body proportions (<Picture 5>). Audio: strictly no background music, only subtle room ambience, soft fabric rustling, and gentle natural breathing.",
+      "prompt": "subject_definitions:\n<Subject 1> is the woman shown across <Picture 1> (front face), <Picture 2> (three-quarter face), and <Picture 3> (side profile), with the exact body proportions and bust/waist/hip silhouette of <Picture 4>. She is wearing the exact outfit, fabric texture, colors, hosiery, and footwear shown in <Picture 5>.\n\nsummary:\nVertical 9:16 medium full shot of <Subject 1> dressed in the exact outfit from <Picture 5> inside the environment of <Picture 6>. She moves gracefully, turning her head and posing smoothly with natural breathing, blinking, and fluid fabric motion while preserving her multi-angle facial identity (<Picture 1>, <Picture 2>, <Picture 3>) and body silhouette (<Picture 4>).\n\nretention_analysis:\n<Subject 1>: preserved - identical facial identity, hairstyle, bangs, and body proportions from <Picture 1>, <Picture 2>, <Picture 3>, and <Picture 4>, completely replacing the swimwear in <Picture 4> with the outfit from <Picture 5>.\n<Picture 5>: fully_preserved - exact outfit worn by <Subject 1>.\n<Picture 6>: fully_preserved - full-frame background environment and lighting.\n\ndetailed_description:\nA photorealistic cinematic live-action video in vertical 9:16 framing inside the room/location shown in <Picture 6>. <Subject 1> stands smoothly facing forward, turns slightly toward a three-quarter angle showing her facial profile and hairstyle cleanly, and smiles gently toward the camera with natural hair and fabric movement. Audio: strictly no background music, only subtle room ambience, soft fabric rustling, and gentle natural breathing.",
       "width": 768,
       "height": 1344,
       "duration_sec": 5,
       "input_assets": {
-        "first_frame": {
-          "source": "drive",
-          "path": "example.png"
-        },
         "charprofile_sheet": {
           "source": "drive",
           "path": "charprofile.png"
+        },
+        "costume_image": {
+          "source": "drive",
+          "path": "costume.png"
+        },
+        "background_image": {
+          "source": "drive",
+          "path": "background.png"
         }
       }
     }
