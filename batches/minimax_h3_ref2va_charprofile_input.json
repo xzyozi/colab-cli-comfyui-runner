@@ -1,0 +1,26 @@
+{
+  "schema_version": "1.0",
+  "batch_id": "h3_ref2va_charprofile_001",
+  "model_name": "minimax_h3",
+  "max_batch_duration_sec": 3600,
+  "min_required_cu": 5.0,
+  "jobs": [
+    {
+      "job_id": "ref2va_charprofile_001",
+      "prompt": "subject_definitions:\n<Subject 1> is the woman shown in <Picture 1>, wearing the exact outfit and standing in the exact environment from <Picture 1>. Her facial identity across front, 45-degree, and side profile angles strictly matches <Picture 2>, <Picture 3>, and <Picture 4>, and her full-body silhouette and proportions match <Picture 5>.\n\nsummary:\nVertical 9:16 medium full shot starting smoothly from <Picture 1>. <Subject 1> turns her head gracefully and moves naturally with soft breathing, blinking, and fluid hair/fabric motion while preserving her consistent multi-angle facial identity (<Picture 2>, <Picture 3>, <Picture 4>) and body proportions (<Picture 5>). Audio: strictly no background music, only subtle room ambience, soft fabric rustling, and gentle natural breathing.",
+      "width": 768,
+      "height": 1344,
+      "duration_sec": 5,
+      "input_assets": {
+        "first_frame": {
+          "source": "drive",
+          "path": "example.png"
+        },
+        "charprofile_sheet": {
+          "source": "drive",
+          "path": "charprofile.png"
+        }
+      }
+    }
+  ]
+}
