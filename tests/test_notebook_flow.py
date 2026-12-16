@@ -1,0 +1,340 @@
+"""`notebooks/minimax_h3_verify.ipynb` のフローを模した自動検証テスト。
+
+Colab / Google Drive / ネットワーク / subprocess をモックし、ノートブックの
+コードセル（資産チェック・環境構築とワークフロー注入・出力履歴保存）を
+そのまま exec して結果を検証する。GPU 確認セルと ComfyUI 起動セルは対象外。
+
+- 実行: `uv run pytest tests/test_notebook_flow.py`
+- ノートブックと workflows/ batches/ は作業ツリーのものを使う（git ref 非依存）。
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Iterator
+import contextlib
+import io
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import types
+from typing import Any
+import urllib.request
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+NOTEBOOK_PATH = REPO_ROOT / "notebooks" / "minimax_h3_verify.ipynb"
+WORKFLOW_REF2VA = "video_minimax_h3_ref2va_charprofile.json"
+WORKFLOW_I2V = "video_minimax_h3_i2v.json"
+
+COMMON_ASSETS = [
+    "models/text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+    "models/vae/minimax_h3_video_vae_int8_convrot.safetensors",
+    "models/vae/minimax_h3_audio_vae_fp32.safetensors",
+]
+REF2VA_ASSETS = COMMON_ASSETS + [
+    "models/diffusion_models/minimax_h3_ref2va_pruned_int8_convrot.safetensors",
+    "models/loras/minimax_h3_ref2v_turbo_4step_v0.1_comfyui_bf16.safetensors",
+]
+I2V_ASSETS = COMMON_ASSETS + [
+    "models/diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+    "models/loras/minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors",
+]
+
+pytestmark = pytest.mark.skipif(not NOTEBOOK_PATH.is_file(), reason="notebook not found")
+
+
+def _load_code_cells() -> list[str]:
+    nb = json.loads(NOTEBOOK_PATH.read_text(encoding="utf-8"))
+    return ["".join(c["source"]) for c in nb["cells"] if c["cell_type"] == "code"]
+
+
+def _find_cell(marker: str) -> str:
+    hits = [src for src in _load_code_cells() if marker in src]
+    assert len(hits) == 1, f"marker {marker!r} matched {len(hits)} cells"
+    return hits[0]
+
+
+class FakeResp:
+    def __init__(self, data: bytes) -> None:
+        self._data = data
+
+    def read(self) -> bytes:
+        return self._data
+
+    def __enter__(self) -> FakeResp:
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        return None
+
+
+class ColabSandbox:
+    """`/content` を tmp_path に差し替えた疑似 Colab 環境。"""
+
+    def __init__(self, root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.root = root
+        self.mp = monkeypatch
+        self.content = root / "content"
+        self.drive_base = self.content / "drive" / "MyDrive" / "ComfyUI"
+        self.comfy = self.content / "ComfyUI"
+        self.secret: str | None = None
+        self.url_blocker: Callable[[str], bool] = lambda url: False
+        self.history: dict[str, Any] | None = None
+        self.run_calls: list[list[str]] = []
+        self.fetched_urls: list[str] = []
+        self.drive_base.mkdir(parents=True)
+
+    # --- 入力の用意 ---
+    def put_models(self, rels: list[str]) -> None:
+        for rel in rels:
+            path = self.drive_base / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"0")
+
+    def put_input(self, rel: str) -> None:
+        path = self.drive_base / "input" / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"\x89PNG")
+
+    # --- モック ---
+    def _urlopen(self, url: Any, timeout: float | None = None) -> FakeResp:
+        url_s = str(url)
+        self.fetched_urls.append(url_s)
+        if "127.0.0.1" in url_s:
+            if self.history is None:
+                raise OSError("ComfyUI not running")
+            return FakeResp(json.dumps(self.history).encode("utf-8"))
+        m = re.search(r"/((?:workflows|batches)/.+)$", url_s)
+        if self.url_blocker(url_s) or not m or not (REPO_ROOT / m.group(1)).is_file():
+            raise OSError(f"HTTP Error 404: {url_s}")
+        return FakeResp((REPO_ROOT / m.group(1)).read_bytes())
+
+    def _run(self, cmd: list[str], *args: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        self.run_calls.append([str(c) for c in cmd])
+        if cmd[0] == "curl":
+            Path(cmd[cmd.index("-o") + 1]).write_bytes(b"x")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    @staticmethod
+    def _symlink(src: Any, dst: Any, *args: Any, **kwargs: Any) -> None:
+        shutil.copytree(src, dst)  # Windows で権限不要にするためコピーで代替
+
+    def run_cell(self, marker: str, overrides: dict[str, str] | None = None) -> str:
+        src = _find_cell(marker).replace("/content", self.content.as_posix())
+        src = src.replace("/tmp/comfyui.log", (self.root / "comfyui.log").as_posix())
+        for key, value in (overrides or {}).items():
+            src, n = re.subn(rf"^{key} = .*$", f"{key} = {value}", src, count=1, flags=re.M)
+            assert n == 1, f"override target not found: {key}"
+
+        secret = self.secret
+
+        def _get(name: str) -> str:
+            if secret is None:
+                raise KeyError(name)
+            return secret
+
+        colab = types.ModuleType("google.colab")
+        setattr(colab, "drive", types.SimpleNamespace(mount=lambda p: None, flush_and_unmount=lambda: None))
+        setattr(colab, "userdata", types.SimpleNamespace(get=_get))
+        google = types.ModuleType("google")
+        setattr(google, "colab", colab)
+
+        self.mp.setitem(sys.modules, "google", google)
+        self.mp.setitem(sys.modules, "google.colab", colab)
+        self.mp.setattr(subprocess, "run", self._run)
+        self.mp.setattr(os, "symlink", self._symlink)
+        self.mp.setattr(urllib.request, "urlopen", self._urlopen)
+        self.mp.setattr(shutil, "which", lambda name, *a, **k: f"/usr/bin/{name}")
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            exec(compile(src, "notebook_cell", "exec"), {"__name__": "__main__"})
+        return buf.getvalue()
+
+    def run_assets_cell(self, overrides: dict[str, str] | None = None) -> str:
+        return self.run_cell("REQUIRED_ASSETS = COMMON_ASSETS", overrides)
+
+    def run_setup_cell(self, overrides: dict[str, str] | None = None) -> str:
+        return self.run_cell("def inject_ref2va_inputs", overrides)
+
+    def run_output_cell(self) -> str:
+        return self.run_cell("export_prompt_sidecars")
+
+    def injected_workflow(self, filename: str) -> dict[str, Any]:
+        path = self.comfy / "user" / "default" / "workflows" / filename
+        data: dict[str, Any] = json.loads(path.read_text(encoding="utf-8"))
+        return data
+
+
+@pytest.fixture
+def sandbox(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[ColabSandbox]:
+    monkeypatch.setenv("CCR_WORKFLOW_MODE", "ref2va_charprofile")
+    yield ColabSandbox(tmp_path, monkeypatch)
+
+
+def node(wf: dict[str, Any], node_id: int) -> dict[str, Any]:
+    found: dict[str, Any] = next(n for n in wf["nodes"] if n["id"] == node_id)
+    return found
+
+
+# ---------------------------------------------------------------------------
+# セル: モデル資産チェック
+# ---------------------------------------------------------------------------
+def test_assets_cell_ok_when_all_present(sandbox: ColabSandbox) -> None:
+    sandbox.put_models(REF2VA_ASSETS)
+    out = sandbox.run_assets_cell()
+    assert "全必須モデル 5 ファイルの確認が完了" in out
+    assert "mode=ref2va_charprofile" in out
+
+
+def test_assets_cell_reports_missing_lora(sandbox: ColabSandbox) -> None:
+    sandbox.put_models(REF2VA_ASSETS[:-1])
+    with pytest.raises(FileNotFoundError) as exc:
+        sandbox.run_assets_cell()
+    assert "ref2v_turbo_4step" in str(exc.value)
+    assert "--with-ref2va" in str(exc.value)
+
+
+def test_assets_cell_i2v_mode(sandbox: ColabSandbox) -> None:
+    sandbox.put_models(I2V_ASSETS)
+    out = sandbox.run_assets_cell({"WORKFLOW_MODE": '"i2v"'})
+    assert "mode=i2v" in out
+
+
+# ---------------------------------------------------------------------------
+# セル: 環境構築・ワークフロー注入 (ref2va)
+# ---------------------------------------------------------------------------
+def test_setup_ref2va_autodetects_all_images(sandbox: ColabSandbox) -> None:
+    for name in ("CharProfile_00010_.png", "SXY-0006_costume.webp", "bg_45.png"):
+        sandbox.put_input(name)
+    out = sandbox.run_setup_cell()
+    wf = sandbox.injected_workflow(WORKFLOW_REF2VA)
+
+    assert node(wf, 164)["widgets_values"][0] == "drive_assets/CharProfile_00010_.png"
+    assert node(wf, 172)["widgets_values"][0] == "drive_assets/SXY-0006_costume.webp"
+    assert node(wf, 173)["widgets_values"][0] == "drive_assets/bg_45.png"
+    assert node(wf, 172).get("mode") != 2
+    assert node(wf, 173).get("mode") != 2
+
+    default_prompt = (sandbox.drive_base / "prompts" / "ref2va_default.txt").read_text(encoding="utf-8").strip()
+    assert node(wf, 138)["widgets_values"][0].strip() == default_prompt
+    for rel in ("custom_nodes/ccr_autoload/js/autoload.js", "custom_nodes/ccr_autoload/__init__.py"):
+        assert (sandbox.comfy / rel).is_file()
+    assert "CIVITAI_TOKEN 未設定" in out
+    assert not any(c[0] == "curl" for c in sandbox.run_calls)
+
+
+def test_setup_ref2va_skips_missing_costume_and_background(sandbox: ColabSandbox) -> None:
+    sandbox.put_input("CharProfile_00010_.png")
+    out = sandbox.run_setup_cell()
+    wf = sandbox.injected_workflow(WORKFLOW_REF2VA)
+
+    inputs = {i["name"]: i for i in node(wf, 136)["inputs"]}
+    assert inputs["ref_images.ref_image_4"]["link"] is None
+    assert inputs["ref_images.ref_image_5"]["link"] is None
+    assert node(wf, 172)["mode"] == 2
+    assert node(wf, 173)["mode"] == 2
+    link_ids = {link[0] for link in wf["links"]}
+    dangling = [
+        (n["id"], i["name"]) for n in wf["nodes"] for i in n.get("inputs", []) if i.get("link") not in (None, *link_ids)
+    ]
+    assert dangling == []
+    assert out.count("[INFO]") == 2
+
+
+def test_setup_ref2va_overrides(sandbox: ColabSandbox) -> None:
+    sandbox.put_input("CharProfile_00010_.png")
+    sandbox.run_setup_cell(
+        {
+            "PROMPT_OVERRIDE": '"TEST PROMPT 日本語"',
+            "SEED_OVERRIDE": "12345",
+            "DURATION_OVERRIDE": "7",
+            "TURBO_4STEP_OVERRIDE": "False",
+        }
+    )
+    wf = sandbox.injected_workflow(WORKFLOW_REF2VA)
+    assert node(wf, 138)["widgets_values"] == ["TEST PROMPT 日本語"]
+    assert node(wf, 136)["widgets_values"][0] == "TEST PROMPT 日本語"
+    assert node(wf, 129)["widgets_values"][0] == 12345
+    assert node(wf, 132)["widgets_values"] == [7.0]
+    for node_id in (141, 142, 146):
+        assert node(wf, node_id)["widgets_values"] == [False]
+
+
+def test_setup_downloads_loras_with_colab_secret_without_leaking(sandbox: ColabSandbox) -> None:
+    sandbox.secret = "dummy-token-value"
+    sandbox.put_input("CharProfile_00010_.png")
+    out = sandbox.run_setup_cell()
+    curls = [c for c in sandbox.run_calls if c[0] == "curl"]
+    assert len(curls) == 2
+    assert "dummy-token-value" not in out
+
+
+def test_setup_falls_back_to_second_raw_base(sandbox: ColabSandbox) -> None:
+    """先頭の RAW_BASE（作業ブランチ）が 404 でも、2番目（develop）から取得できる。"""
+    sandbox.url_blocker = lambda url: "/develop/" not in url
+    sandbox.put_input("CharProfile_00010_.png")
+    out = sandbox.run_setup_cell()
+    assert f"Downloaded {WORKFLOW_REF2VA} from:" in out
+    assert "/develop/" in out
+
+
+# ---------------------------------------------------------------------------
+# セル: 環境構築 (i2v 回帰)
+# ---------------------------------------------------------------------------
+def test_setup_i2v_injects_first_frame(sandbox: ColabSandbox, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("CCR_WORKFLOW_MODE", "i2v")
+    sandbox.put_input("first_frame.png")
+    sandbox.run_setup_cell()
+    wf = sandbox.injected_workflow(WORKFLOW_I2V)
+    assert node(wf, 182)["widgets_values"][0] == "drive_assets/first_frame.png"
+
+
+# ---------------------------------------------------------------------------
+# セル: 出力履歴 -> .prompt.txt
+# ---------------------------------------------------------------------------
+def test_output_cell_writes_prompt_sidecar(sandbox: ColabSandbox) -> None:
+    out_dir = sandbox.drive_base / "output"
+    out_dir.mkdir(parents=True)
+    (out_dir / "vid_00001.mp4").write_bytes(b"0" * 1024)
+    sandbox.history = {
+        "pid-1": {
+            "prompt": [
+                0,
+                "pid-1",
+                {
+                    "1": {"class_type": "PrimitiveStringMultiline", "inputs": {"value": "hello prompt"}},
+                    "2": {"class_type": "KSampler", "inputs": {"seed": 42}},
+                },
+            ],
+            "outputs": {"9": {"videos": [{"filename": "vid_00001.mp4", "subfolder": "", "type": "output"}]}},
+        }
+    }
+    out = sandbox.run_output_cell()
+    sidecar = (out_dir / "vid_00001.prompt.txt").read_text(encoding="utf-8")
+    assert "hello prompt" in sidecar
+    assert "# seed: 42" in sidecar
+    assert "1 件の .prompt.txt" in out
+
+
+# ---------------------------------------------------------------------------
+# 静的チェック: 参照ファイル整合
+# ---------------------------------------------------------------------------
+def test_static_references_are_consistent() -> None:
+    wf = json.loads((REPO_ROOT / "workflows" / "minimax_h3" / WORKFLOW_REF2VA).read_text(encoding="utf-8"))
+    ids = {n["id"] for n in wf["nodes"]}
+    required = {129, 132, 136, 138, 141, 142, 146, 164, 172, 173}
+    assert required <= ids, f"missing nodes: {required - ids}"
+
+    batch = json.loads((REPO_ROOT / "batches" / "minimax_h3_ref2va_charprofile_input.json").read_text(encoding="utf-8"))
+    job = batch["jobs"][0] if isinstance(batch.get("jobs"), list) else batch
+    assert isinstance(job.get("prompt"), str) and job["prompt"].strip()
+
+    stage = (REPO_ROOT / "scripts" / "stage_minimax_h3.sh").read_text(encoding="utf-8")
+    assert "minimax_h3_ref2va_pruned_int8_convrot" in stage
+    assert "ref2v_turbo_4step" in stage
