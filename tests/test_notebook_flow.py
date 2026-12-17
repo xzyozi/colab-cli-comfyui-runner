@@ -276,12 +276,26 @@ def test_setup_downloads_loras_with_colab_secret_without_leaking(sandbox: ColabS
 
 
 def test_setup_falls_back_to_second_raw_base(sandbox: ColabSandbox) -> None:
-    """先頭の RAW_BASE（作業ブランチ）が 404 でも、2番目（develop）から取得できる。"""
-    sandbox.url_blocker = lambda url: "/develop/" not in url
+    """先頭の RAW_BASE（develop）が 404 でも、2番目（作業ブランチ）から取得できる。"""
+    sandbox.url_blocker = lambda url: "/develop/" in url
     sandbox.put_input("CharProfile_00010_.png")
     out = sandbox.run_setup_cell()
     assert f"Downloaded {WORKFLOW_REF2VA} from:" in out
-    assert "/develop/" in out
+    assert "/feat/minimax-h3-ref2va-charprofile/" in out
+
+
+def test_setup_prefers_drive_workflow_over_raw_base(sandbox: ColabSandbox) -> None:
+    """Drive の workflows/ に定義があれば GitHub (develop 等) より優先して読み込む。"""
+    wf_src = (REPO_ROOT / "workflows" / "minimax_h3" / WORKFLOW_REF2VA).read_bytes()
+    wf_dir = sandbox.drive_base / "workflows"
+    wf_dir.mkdir(parents=True, exist_ok=True)
+    (wf_dir / WORKFLOW_REF2VA).write_bytes(wf_src)
+    (wf_dir / "model_manifest.json").write_text('{"schema_version":"1.0"}', encoding="utf-8")
+    sandbox.put_input("CharProfile_00010_.png")
+    out = sandbox.run_setup_cell()
+    assert f"Loaded {WORKFLOW_REF2VA} from: drive:" in out
+    assert "[Workflow Config] model_manifest.json: drive:" in out
+    assert "[Workflow Config] workflow_api.json: 未配置" in out
 
 
 # ---------------------------------------------------------------------------
