@@ -10,6 +10,7 @@ Colab / Google Drive / ネットワーク / subprocess をモックし、ノー�
 
 from __future__ import annotations
 
+import ast
 from collections.abc import Callable, Iterator
 import contextlib
 import io
@@ -402,3 +403,84 @@ def test_static_references_are_consistent() -> None:
     stage = (REPO_ROOT / "scripts" / "stage_minimax_h3.sh").read_text(encoding="utf-8")
     assert "minimax_h3_ref2va_pruned_int8_convrot" in stage
     assert "ref2v_turbo_4step" in stage
+
+    setup_sh = (REPO_ROOT / "scripts" / "setup.sh").read_text(encoding="utf-8")
+    assert "repo_url=\"${repo_url%$'\\r'}\"" in setup_sh
+
+
+def test_setup_configures_autoload_api_export(sandbox: ColabSandbox, monkeypatch: pytest.MonkeyPatch) -> None:
+    """ccr_autoload に API 形式自動保存エンドポイントとバリアント別ファイル名が書き込まれる。"""
+    sandbox.put_input("CharProfile_00010_.png")
+    sandbox.put_input("costume_01.webp")
+    sandbox.put_input("bg_01.png")
+    out_full = sandbox.run_setup_cell()
+    assert "[API Export]" in out_full
+
+    ext_dir = sandbox.comfy / "custom_nodes" / "ccr_autoload"
+    init_src = (ext_dir / "__init__.py").read_text(encoding="utf-8")
+    ast.parse(init_src)
+    assert "/ccr/export_api" in init_src
+    assert (sandbox.drive_base / "workflows" / "exported").as_posix() in init_src
+
+    autoload_js = (ext_dir / "js" / "autoload.js").read_text(encoding="utf-8")
+    assert "app.graphToPrompt()" in autoload_js
+    assert "workflow_api_ref2va_full.json" in autoload_js
+
+    # I2V モード時は workflow_api_i2v.json
+    monkeypatch.setenv("CCR_WORKFLOW_MODE", "i2v")
+    sandbox.put_input("first_frame.png")
+    sandbox.run_setup_cell()
+    autoload_i2v = (ext_dir / "js" / "autoload.js").read_text(encoding="utf-8")
+    assert "workflow_api_i2v.json" in autoload_i2v
+
+
+def test_minimax_h3_manifest_templates_validate_and_inject() -> None:
+    """I2V / Ref2VA マニフェスト雛形が ModelManifest 検証と dry-run 用パラメータ注入を通過する。"""
+    from colab_cli_comfyui_runner.models import BatchSpec, ModelManifest
+    from colab_cli_comfyui_runner.workflow import inject_workflow_params, resolve_job_parameters
+
+    i2v_raw = json.loads((REPO_ROOT / "workflows" / "minimax_h3" / "model_manifest.template.json").read_text("utf-8"))
+    i2v_manifest = ModelManifest.from_dict(i2v_raw, expected_model_name="minimax_h3")
+    i2v_batch_raw = json.loads((REPO_ROOT / "batches" / "minimax_h3_i2v_input.json").read_text("utf-8"))
+    i2v_batch = BatchSpec.from_dict(i2v_batch_raw, duration_bounds=i2v_manifest.duration_bounds)
+    i2v_api_stub = {
+        target.node_id: {"class_type": "Stub", "inputs": {target.input_key: ""}}
+        for target in i2v_manifest.node_mappings.values()
+    }
+    params = resolve_job_parameters(i2v_batch.jobs[0], i2v_manifest, seed_generator=lambda: 7)
+    injected_i2v = inject_workflow_params(
+        i2v_api_stub,
+        i2v_manifest,
+        i2v_batch.jobs[0],
+        batch_id=i2v_batch.batch_id,
+        resolved_params=params,
+        uploaded_local_assets={},
+    )
+    assert injected_i2v["173"]["inputs"]["value"] == i2v_batch.jobs[0].prompt
+    assert injected_i2v["182"]["inputs"]["image"] == "drive_assets/example.png"
+
+    ref2va_raw = json.loads(
+        (REPO_ROOT / "workflows" / "minimax_h3" / "ref2va_manifest.template.json").read_text("utf-8")
+    )
+    ref2va_manifest = ModelManifest.from_dict(ref2va_raw, expected_model_name="minimax_h3_ref2va_full")
+    ref2va_batch_raw = json.loads(
+        (REPO_ROOT / "batches" / "minimax_h3_ref2va_charprofile_input.json").read_text("utf-8")
+    )
+    ref2va_batch_raw["model_name"] = "minimax_h3_ref2va_full"
+    ref2va_batch = BatchSpec.from_dict(ref2va_batch_raw, duration_bounds=ref2va_manifest.duration_bounds)
+    ref2va_api_stub = {
+        target.node_id: {"class_type": "Stub", "inputs": {target.input_key: ""}}
+        for target in ref2va_manifest.node_mappings.values()
+    }
+    params2 = resolve_job_parameters(ref2va_batch.jobs[0], ref2va_manifest, seed_generator=lambda: 11)
+    injected_ref2va = inject_workflow_params(
+        ref2va_api_stub,
+        ref2va_manifest,
+        ref2va_batch.jobs[0],
+        batch_id=ref2va_batch.batch_id,
+        resolved_params=params2,
+        uploaded_local_assets={},
+    )
+    assert injected_ref2va["164"]["inputs"]["image"] == "drive_assets/charprofile.png"
+    assert injected_ref2va["172"]["inputs"]["image"] == "drive_assets/costume.png"
+    assert injected_ref2va["173"]["inputs"]["image"] == "drive_assets/background.png"

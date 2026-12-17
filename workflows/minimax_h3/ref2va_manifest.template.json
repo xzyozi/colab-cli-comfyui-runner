@@ -1,0 +1,52 @@
+{
+  "schema_version": "1.0",
+  "model_name": "minimax_h3_ref2va_full",
+  "workflow_template_path": "workflow_api.json",
+  "required_drive_assets": [
+    "models/diffusion_models/minimax_h3_ref2va_pruned_int8_convrot.safetensors",
+    "models/text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+    "models/vae/minimax_h3_video_vae_int8_convrot.safetensors",
+    "models/vae/minimax_h3_audio_vae_fp32.safetensors",
+    "models/loras/minimax_h3_ref2v_turbo_4step_v0.1_comfyui_bf16.safetensors"
+  ],
+  "node_mappings": {
+    "prompt": {
+      "node_id": "138",
+      "input_key": "value"
+    },
+    "duration_sec": {
+      "node_id": "132",
+      "input_key": "value"
+    },
+    "seed": {
+      "node_id": "129",
+      "input_key": "noise_seed"
+    },
+    "output_prefix": {
+      "node_id": "174",
+      "input_key": "filename_prefix"
+    },
+    "charprofile_sheet": {
+      "node_id": "164",
+      "input_key": "image"
+    },
+    "costume_image": {
+      "node_id": "172",
+      "input_key": "image"
+    },
+    "background_image": {
+      "node_id": "173",
+      "input_key": "image"
+    }
+  },
+  "default_params": {
+    "width": 768,
+    "height": 1344,
+    "duration_sec": 5,
+    "seed": null
+  },
+  "nodes_path": "nodes.txt",
+  "default_job_timeout_sec": 900,
+  "min_duration_sec": 4,
+  "max_duration_sec": 15
+}
