@@ -113,6 +113,7 @@ fi
 if [[ -f "${SETUP_DIR}/nodes.txt" ]]; then
   mkdir -p "${COMFY_DIR}/custom_nodes"
   while IFS= read -r repo_url || [[ -n "${repo_url}" ]]; do
+    repo_url="${repo_url%$'\r'}"
     [[ -z "${repo_url}" || "${repo_url}" =~ ^# ]] && continue
     repo_name="$(basename "${repo_url}" .git)"
     target_node_dir="${COMFY_DIR}/custom_nodes/${repo_name}"
