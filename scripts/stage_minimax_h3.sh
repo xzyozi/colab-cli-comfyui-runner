@@ -98,12 +98,17 @@ download_file \
   "${DRIVE_BASE}/models/loras/minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors" \
   1900000000
 
-# 5. Optional Ref2VA diffusion model (20.97 GB)
+# 5. Optional Ref2VA diffusion model (20.97 GB) & Turbo 4-step LoRA (1.96 GB)
 if [[ "${WITH_REF2VA}" -eq 1 ]]; then
   download_file \
     "${BASE_URL}/diffusion_models/minimax_h3_ref2va_pruned_int8_convrot.safetensors" \
     "${DRIVE_BASE}/models/diffusion_models/minimax_h3_ref2va_pruned_int8_convrot.safetensors" \
     20000000000
+
+  download_file \
+    "${BASE_URL}/loras/minimax_h3_ref2v_turbo_4step_v0.1_comfyui_bf16.safetensors" \
+    "${DRIVE_BASE}/models/loras/minimax_h3_ref2v_turbo_4step_v0.1_comfyui_bf16.safetensors" \
+    1900000000
 fi
 
 echo "=== Drive staging complete ==="
