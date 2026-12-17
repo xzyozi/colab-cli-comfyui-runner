@@ -285,7 +285,7 @@ def test_setup_falls_back_to_second_raw_base(sandbox: ColabSandbox) -> None:
 
 
 def test_setup_prefers_drive_workflow_over_raw_base(sandbox: ColabSandbox) -> None:
-    """Drive の workflows/ に定義があれば GitHub (develop 等) より優先して読み込む。"""
+    """Drive の workflows/ に定義があれば GitHub (develop 等) より優先して読み込み警告を出す。"""
     wf_src = (REPO_ROOT / "workflows" / "minimax_h3" / WORKFLOW_REF2VA).read_bytes()
     wf_dir = sandbox.drive_base / "workflows"
     wf_dir.mkdir(parents=True, exist_ok=True)
@@ -294,8 +294,58 @@ def test_setup_prefers_drive_workflow_over_raw_base(sandbox: ColabSandbox) -> No
     sandbox.put_input("CharProfile_00010_.png")
     out = sandbox.run_setup_cell()
     assert f"Loaded {WORKFLOW_REF2VA} from: drive:" in out
+    assert "[WARN] Drive 側のワークフロー定義を優先使用しています" in out
     assert "[Workflow Config] model_manifest.json: drive:" in out
     assert "[Workflow Config] workflow_api.json: 未配置" in out
+
+
+def test_setup_broken_drive_workflow_falls_back_to_github(sandbox: ColabSandbox) -> None:
+    """Drive のワークフロー JSON が破損していても警告を出して GitHub へフォールバックする。"""
+    wf_dir = sandbox.drive_base / "workflows"
+    wf_dir.mkdir(parents=True, exist_ok=True)
+    (wf_dir / WORKFLOW_REF2VA).write_text('{"nodes": [', encoding="utf-8")
+    sandbox.put_input("CharProfile_00010_.png")
+    out = sandbox.run_setup_cell()
+    assert "[WARN] Drive JSON が破損しているためスキップして GitHub へフォールバックします" in out
+    assert f"Downloaded {WORKFLOW_REF2VA} from: https://" in out
+    wf = sandbox.injected_workflow(WORKFLOW_REF2VA)
+    assert node(wf, 164)["widgets_values"][0] == "drive_assets/CharProfile_00010_.png"
+
+
+def test_setup_invalid_drive_nodes_and_input_json_fall_back(sandbox: ColabSandbox) -> None:
+    """Drive の空 nodes.txt や破損した input JSON があっても警告を出して安全にフォールバックする。"""
+    wf_dir = sandbox.drive_base / "workflows"
+    wf_dir.mkdir(parents=True, exist_ok=True)
+    (wf_dir / "nodes.txt").write_text("# comment only\n\n", encoding="utf-8")
+    sandbox.put_input("CharProfile_00010_.png")
+    (sandbox.drive_base / "input" / "ref2va_input.json").write_text("{broken", encoding="utf-8")
+    out = sandbox.run_setup_cell()
+    assert "[WARN] Drive nodes.txt が空またはコメントのみのため" in out
+    assert "Loaded nodes.txt from: https://" in out
+    assert "[WARN] Drive 入力 JSON が破損しているためスキップします" in out
+
+
+def test_setup_batches_json_prefers_drive_and_falls_back_when_broken(sandbox: ColabSandbox) -> None:
+    """batches/ JSON も Drive を優先し、破損時は GitHub へフォールバックする。"""
+    batch_dir = sandbox.drive_base / "batches"
+    batch_dir.mkdir(parents=True, exist_ok=True)
+    custom_batch = {"jobs": [{"prompt": "DRIVE BATCH PROMPT", "duration_sec": 6}]}
+    (batch_dir / "minimax_h3_ref2va_charprofile_input.json").write_text(
+        json.dumps(custom_batch),
+        encoding="utf-8",
+    )
+    sandbox.put_input("CharProfile_00010_.png")
+    out = sandbox.run_setup_cell()
+    assert "[WARN] Drive 側のバッチ定義を優先使用しています" in out
+    wf = sandbox.injected_workflow(WORKFLOW_REF2VA)
+    assert node(wf, 138)["widgets_values"] == ["DRIVE BATCH PROMPT"]
+    assert node(wf, 132)["widgets_values"] == [6.0]
+
+    # 破損時はフォールバック
+    (batch_dir / "minimax_h3_ref2va_charprofile_input.json").write_text("{invalid", encoding="utf-8")
+    (sandbox.drive_base / "prompts" / "ref2va_default.txt").unlink()
+    out2 = sandbox.run_setup_cell()
+    assert "[WARN] Drive JSON が破損しているためスキップして GitHub へフォールバックします" in out2
 
 
 # ---------------------------------------------------------------------------
