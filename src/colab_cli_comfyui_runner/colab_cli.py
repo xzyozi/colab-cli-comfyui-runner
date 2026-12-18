@@ -38,8 +38,47 @@ _DRIVE_AUTH_URL_RE = re.compile(r"(https://accounts\.google\.com/o/oauth2/v2/aut
 _DRIVEMOUNT_FAILURE_MARKERS = ("ValueError: mount failed", "Drive credentials could not be propagated")
 
 
+def _find_chromium_executable() -> str | None:
+    """前面ウィンドウ起動 (--new-window) に使う Chrome / Edge 実行ファイルを探索する。"""
+    for candidate_name in ("chrome", "google-chrome", "msedge"):
+        found = shutil.which(candidate_name)
+        if found:
+            return found
+    if sys.platform == "win32":
+        for path_str in (
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+            r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+            r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+        ):
+            if Path(path_str).is_file():
+                return path_str
+    return None
+
+
 def open_url_in_foreground(url: str) -> bool:
-    """認可URLを既定ブラウザで明示的に開く（Windows環境ではShellExecuteを優先する）。"""
+    """認可URLをブラウザの新しいウィンドウで前面に開く。"""
+    browser_bin = _find_chromium_executable()
+    if browser_bin is not None:
+        try:
+            popen_kwargs: dict[str, Any] = {
+                "stdout": subprocess.DEVNULL,
+                "stderr": subprocess.DEVNULL,
+                "start_new_session": True,
+            }
+            if sys.platform == "win32":
+                startupinfo_cls = getattr(subprocess, "STARTUPINFO", None)
+                if callable(startupinfo_cls):
+                    startupinfo = startupinfo_cls()
+                    startupinfo.dwFlags |= int(getattr(subprocess, "STARTF_USESHOWWINDOW", 1))
+                    startupinfo.wShowWindow = int(getattr(subprocess, "SW_SHOWNORMAL", 1))
+                    popen_kwargs["startupinfo"] = startupinfo
+            subprocess.Popen([browser_bin, "--new-window", url], **popen_kwargs)
+            return True
+        except OSError:
+            logger.warning(
+                "--new-window でのブラウザ起動に失敗したため既定ハンドラへフォールバックします。", exc_info=True
+            )
     if sys.platform == "win32":
         startfile = getattr(os, "startfile", None)
         if callable(startfile):

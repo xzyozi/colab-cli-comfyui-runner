@@ -139,6 +139,35 @@ def test_subprocess_colab_cli_runner_success_and_errors(monkeypatch: pytest.Monk
         runner.new_session("ccr-1")
 
 
+def test_open_url_in_foreground_uses_chromium_new_window_and_fallbacks(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`open_url_in_foreground` が Chrome/Edge `--new-window` とフォールバックを正しく呼ぶこと。"""
+    from colab_cli_comfyui_runner.colab_cli import open_url_in_foreground
+
+    popen_calls: list[list[str]] = []
+
+    def _fake_popen(cmd: list[str], **_kw: Any) -> object:
+        popen_calls.append(cmd)
+        return object()
+
+    monkeypatch.setattr("colab_cli_comfyui_runner.colab_cli._find_chromium_executable", lambda: "chrome.exe")
+    monkeypatch.setattr("colab_cli_comfyui_runner.colab_cli.subprocess.Popen", _fake_popen)
+    assert open_url_in_foreground("https://accounts.google.com/o/oauth2/v2/auth?x=1") is True
+    assert popen_calls == [["chrome.exe", "--new-window", "https://accounts.google.com/o/oauth2/v2/auth?x=1"]]
+
+    # Chromium 未検出時は webbrowser へフォールバックすること
+    wb_calls: list[tuple[str, int, bool]] = []
+
+    def _record_wb(url: str, new: int = 0, autoraise: bool = True) -> bool:
+        wb_calls.append((url, new, autoraise))
+        return True
+
+    monkeypatch.setattr("colab_cli_comfyui_runner.colab_cli._find_chromium_executable", lambda: None)
+    monkeypatch.setattr("colab_cli_comfyui_runner.colab_cli.os", object())
+    monkeypatch.setattr("colab_cli_comfyui_runner.colab_cli.webbrowser.open", _record_wb)
+    assert open_url_in_foreground("https://example.com/auth") is True
+    assert wb_calls == [("https://example.com/auth", 2, True)]
+
+
 class _FakePopen:
     def __init__(
         self,
