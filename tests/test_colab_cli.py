@@ -18,13 +18,30 @@ from colab_cli_comfyui_runner.errors import (
 )
 
 
-def _completed(args: list[str], returncode: int = 0, stdout: str = "", stderr: str = "") -> subprocess.CompletedProcess[str]:
+def _completed(
+    args: list[str], returncode: int = 0, stdout: str = "", stderr: str = ""
+) -> subprocess.CompletedProcess[str]:
     return subprocess.CompletedProcess(args=args, returncode=returncode, stdout=stdout, stderr=stderr)
+
+
+class _FakeDrivemountPopen:
+    def __init__(self, *, returncode: int = 0, output: str = "Mounted at /content/drive\n") -> None:
+        self.returncode = returncode
+        self.stdout = io.BytesIO(output.encode("utf-8"))
+        self.killed = False
+
+    def wait(self, timeout: int | None = None) -> int:
+        _ = timeout
+        return self.returncode
+
+    def kill(self) -> None:
+        self.killed = True
 
 
 def test_subprocess_colab_cli_runner_success_and_errors(monkeypatch: pytest.MonkeyPatch) -> None:
     """SubprocessColabCliRunner の全CLIサブコマンド成功・異常系を検証する。"""
     recorded: list[tuple[list[str], dict[str, Any]]] = []
+    opened_urls: list[str] = []
 
     def _fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         recorded.append((cmd, kwargs))
@@ -34,8 +51,23 @@ def test_subprocess_colab_cli_runner_success_and_errors(monkeypatch: pytest.Monk
             return _completed(cmd, stdout='["ccr-1"]')
         return _completed(cmd)
 
+    def _fake_popen(cmd: list[str], **kwargs: Any) -> _FakeDrivemountPopen:
+        recorded.append((cmd, kwargs))
+        return _FakeDrivemountPopen(
+            output=(
+                "[colab] REQUIRED: Google Drive Authorization needed.\n"
+                "https://accounts.google.com/o/oauth2/v2/auth?client_id=test&state=ok\n"
+                "Press Enter after you have granted access... \n"
+            )
+        )
+
+    def _record_open(url: str) -> bool:
+        opened_urls.append(url)
+        return True
+
     monkeypatch.setattr("colab_cli_comfyui_runner.colab_cli.subprocess.run", _fake_run)
-    runner = SubprocessColabCliRunner()
+    monkeypatch.setattr("colab_cli_comfyui_runner.colab_cli.subprocess.Popen", _fake_popen)
+    runner = SubprocessColabCliRunner(url_opener=_record_open)
 
     assert runner.get_usage() == 123.5
     assert runner.list_sessions() == {"ccr-1"}
@@ -46,20 +78,24 @@ def test_subprocess_colab_cli_runner_success_and_errors(monkeypatch: pytest.Monk
     assert recorded[2][0] == ["colab", "new", "-s", "ccr-1", "--gpu", "A100", "--high-mem"]
     assert recorded[2][1]["capture_output"] is True
     assert recorded[3][0] == ["colab", "drivemount", "-s", "ccr-1"]
-    assert recorded[3][1]["capture_output"] is False
-    assert recorded[3][1]["timeout"] == 600
+    assert recorded[3][1]["stdout"] is subprocess.PIPE
+    assert opened_urls == ["https://accounts.google.com/o/oauth2/v2/auth?client_id=test&state=ok"]
     assert recorded[4][0] == ["colab", "stop", "-s", "ccr-1"]
 
-    # 非ゼロ終了コード時の例外種別確認（capture_output=False時のstderr=None含む）
+    # 非ゼロ終了コード時の例外種別確認
     monkeypatch.setattr("colab_cli_comfyui_runner.colab_cli._DRIVEMOUNT_RETRY_DELAY_SEC", 0.0)
     monkeypatch.setattr(
         "colab_cli_comfyui_runner.colab_cli.subprocess.run",
         lambda cmd, **kw: subprocess.CompletedProcess(
             args=cmd,
             returncode=1,
-            stdout=None if kw.get("capture_output") is False else "",
-            stderr=None if kw.get("capture_output") is False else "boom",
+            stdout="",
+            stderr="boom",
         ),
+    )
+    monkeypatch.setattr(
+        "colab_cli_comfyui_runner.colab_cli.subprocess.Popen",
+        lambda _cmd, **_kw: _FakeDrivemountPopen(returncode=1, output="Connection was lost.\n"),
     )
     with pytest.raises(PreflightCuError):
         runner.get_usage()
@@ -72,15 +108,23 @@ def test_subprocess_colab_cli_runner_success_and_errors(monkeypatch: pytest.Monk
     with pytest.raises(VmProvisionError):
         runner.stop_session("ccr-1")
 
+    # returncode=0 でも mount failed 出力時は失敗扱いになること
+    monkeypatch.setattr(
+        "colab_cli_comfyui_runner.colab_cli.subprocess.Popen",
+        lambda _cmd, **_kw: _FakeDrivemountPopen(returncode=0, output="ValueError: mount failed\n"),
+    )
+    with pytest.raises(VmProvisionError, match="mount failed"):
+        runner.drivemount("ccr-1")
+
     # drivemount 1回目失敗 -> 2回目成功時のリトライ確認
     dm_attempts = {"count": 0}
 
-    def _flaky_drivemount(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+    def _flaky_drivemount(_cmd: list[str], **_kw: Any) -> _FakeDrivemountPopen:
         dm_attempts["count"] += 1
         code = 1 if dm_attempts["count"] == 1 else 0
-        return subprocess.CompletedProcess(args=cmd, returncode=code, stdout=None, stderr=None)
+        return _FakeDrivemountPopen(returncode=code)
 
-    monkeypatch.setattr("colab_cli_comfyui_runner.colab_cli.subprocess.run", _flaky_drivemount)
+    monkeypatch.setattr("colab_cli_comfyui_runner.colab_cli.subprocess.Popen", _flaky_drivemount)
     runner.drivemount("ccr-1")
     assert dm_attempts["count"] == 2
 

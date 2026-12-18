@@ -2,17 +2,20 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 import json
 import logging
+import os
 from pathlib import Path
 import re
 import shutil
 import socket
 import subprocess
 import sys
+import threading
 import time
 from typing import Any, Protocol
+import webbrowser
 
 from colab_cli_comfyui_runner.errors import (
     PreflightCuError,
@@ -31,6 +34,27 @@ _SSH_MAX_ATTEMPTS = 5
 _SSH_429_RETRY_DELAY_SEC = 3.0
 _DRIVEMOUNT_MAX_ATTEMPTS = 2
 _DRIVEMOUNT_RETRY_DELAY_SEC = 5.0
+_DRIVE_AUTH_URL_RE = re.compile(r"(https://accounts\.google\.com/o/oauth2/v2/auth\S+)")
+_DRIVEMOUNT_FAILURE_MARKERS = ("ValueError: mount failed", "Drive credentials could not be propagated")
+
+
+def open_url_in_foreground(url: str) -> bool:
+    """認可URLを既定ブラウザで明示的に開く（Windows環境ではShellExecuteを優先する）。"""
+    if sys.platform == "win32":
+        startfile = getattr(os, "startfile", None)
+        if callable(startfile):
+            try:
+                startfile(url)
+                return True
+            except OSError:
+                logger.warning(
+                    "os.startfile でのブラウザ起動に失敗したため webbrowser へフォールバックします。", exc_info=True
+                )
+    try:
+        return bool(webbrowser.open(url, new=2, autoraise=True))
+    except Exception:
+        logger.warning("ブラウザの自動起動に失敗しました。", exc_info=True)
+        return False
 
 
 def _is_ssh_429(stderr_text: str) -> bool:
@@ -234,13 +258,20 @@ class SshTransport(Protocol):
 class SubprocessColabCliRunner:
     """サブプロセス経由で `google-colab-cli` (`colab`) を実行する実装。"""
 
-    def __init__(self, executable: str = "colab") -> None:
+    def __init__(
+        self,
+        executable: str = "colab",
+        *,
+        url_opener: Callable[[str], bool] | None = None,
+    ) -> None:
         """ランナーを初期化する。
 
         Args:
             executable: `colab` CLI実行コマンド名。
+            url_opener: Drive認可URLをブラウザで開くコールバック（省略時は前面起動ヘルパー）。
         """
         self._executable = executable
+        self._url_opener: Callable[[str], bool] = url_opener or open_url_in_foreground
 
     def _run(
         self,
@@ -328,12 +359,75 @@ class SubprocessColabCliRunner:
                 f"colab new が失敗しました (session={session_name}, code={proc.returncode}): {proc.stderr.strip()}"
             )
 
+    def _run_drivemount_once(self, session_name: str, *, timeout_sec: int) -> tuple[int, str]:
+        """`colab drivemount` を1回実行し、出力から認可URLを検知して前面ブラウザで開く。"""
+        cmd = [self._executable, "drivemount", "-s", session_name]
+        env = {**os.environ, "PYTHONUNBUFFERED": "1", "PYTHONIOENCODING": "utf-8"}
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                bufsize=0,
+                env=env,
+            )
+        except OSError as exc:
+            raise VmProvisionError(f"colab CLI 実行に失敗しました (drivemount -s {session_name}): {exc}") from exc
+
+        chunks: list[str] = []
+        opened_urls: set[str] = set()
+
+        def _pump_output() -> None:
+            stream = proc.stdout
+            if stream is None:
+                return
+            line_buf = ""
+            while True:
+                raw: bytes = b""
+                if hasattr(stream, "fileno"):
+                    try:
+                        raw = os.read(stream.fileno(), 4096)
+                    except OSError:
+                        raw = stream.read(4096)
+                else:
+                    raw = stream.read(4096)
+                if not raw:
+                    break
+                text = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else str(raw)
+                chunks.append(text)
+                sys.stderr.write(text)
+                sys.stderr.flush()
+                line_buf += text
+                while "\n" in line_buf:
+                    line, line_buf = line_buf.split("\n", 1)
+                    match = _DRIVE_AUTH_URL_RE.search(line)
+                    if match:
+                        auth_url = match.group(1)
+                        if auth_url not in opened_urls:
+                            opened_urls.add(auth_url)
+                            self._url_opener(auth_url)
+
+        reader = threading.Thread(target=_pump_output, daemon=True)
+        reader.start()
+        try:
+            returncode = proc.wait(timeout=timeout_sec)
+        except subprocess.TimeoutExpired as exc:
+            proc.kill()
+            proc.wait(timeout=5)
+            reader.join(timeout=2)
+            raise VmProvisionError(
+                f"colab CLI 実行に失敗しました (drivemount -s {session_name}): timed out after {timeout_sec}s"
+            ) from exc
+        reader.join(timeout=2)
+        return returncode, "".join(chunks)
+
     def drivemount(self, session_name: str, *, timeout_sec: int = 600) -> None:
         """`colab drivemount` で Google Drive をマウントする。
 
         初回または Drive 権限再承認が必要な場合、`colab drivemount` が対話端末に
-        認可 URL と Enter 待ちプロンプトを出すため標準入出力を捕捉せず継承する。
-        VM起動直後のカーネルWebSocket一時切断 (`Connection was lost.`) に備え最大1回再試行する。
+        認可 URL と Enter 待ちプロンプトを出すため標準入力を継承しつつ出力を監視し、
+        検知した認可 URL を明示的にブラウザ前面へ開く。
+        VM起動直後のカーネルWebSocket一時切断やマウント失敗時は最大1回再試行する。
 
         Args:
             session_name: 対象セッション名。
@@ -343,23 +437,23 @@ class SubprocessColabCliRunner:
             VmProvisionError: マウントに失敗した場合。
         """
         for attempt in range(1, _DRIVEMOUNT_MAX_ATTEMPTS + 1):
-            proc = self._run(["drivemount", "-s", session_name], timeout_sec=timeout_sec, capture_output=False)
-            if proc.returncode == 0:
+            returncode, output = self._run_drivemount_once(session_name, timeout_sec=timeout_sec)
+            failed_marker = next((m for m in _DRIVEMOUNT_FAILURE_MARKERS if m in output), None)
+            if returncode == 0 and failed_marker is None:
                 return
             if attempt < _DRIVEMOUNT_MAX_ATTEMPTS:
                 logger.warning(
-                    "colab drivemount が非ゼロ終了 (code=%d) したため %.1f秒後に再試行します (%d/%d)。",
-                    proc.returncode,
+                    "colab drivemount が失敗 (code=%d, marker=%s) したため %.1f秒後に再試行します (%d/%d)。",
+                    returncode,
+                    failed_marker or "none",
                     _DRIVEMOUNT_RETRY_DELAY_SEC,
                     attempt,
                     _DRIVEMOUNT_MAX_ATTEMPTS,
                 )
                 time.sleep(_DRIVEMOUNT_RETRY_DELAY_SEC)
                 continue
-            stderr_msg = (proc.stderr or "").strip()
-            raise VmProvisionError(
-                f"colab drivemount が失敗しました (session={session_name}, code={proc.returncode}): {stderr_msg}"
-            )
+            reason = failed_marker or f"code={returncode}"
+            raise VmProvisionError(f"colab drivemount が失敗しました (session={session_name}, {reason})")
 
     def stop_session(self, session_name: str, *, timeout_sec: int = 60) -> None:
         """`colab stop` でセッションを停止する。
@@ -658,6 +752,7 @@ __all__ = [
     "SubprocessTunnelHandle",
     "TunnelHandle",
     "build_ssh_options",
+    "open_url_in_foreground",
     "parse_cu_usage",
     "parse_sessions",
 ]
