@@ -35,6 +35,10 @@ def _is_ssh_429(stderr_text: str) -> bool:
     return any(marker in stderr_text for marker in _SSH_429_MARKERS)
 
 
+def _strip_colab_notices(output: str) -> str:
+    return "\n".join(line for line in output.splitlines() if not line.strip().lower().startswith("[colab]"))
+
+
 def parse_cu_usage(output: str) -> float:
     """`colab usage` の標準出力から残高CU数値を抽出する。
 
@@ -47,7 +51,7 @@ def parse_cu_usage(output: str) -> float:
     Raises:
         PreflightCuError: 出力からCU残高を解釈できない場合。
     """
-    stripped = output.strip()
+    stripped = _strip_colab_notices(output).strip()
     if not stripped:
         raise PreflightCuError("colab usage の出力が空です。")
 
@@ -82,7 +86,7 @@ def parse_sessions(output: str) -> set[str]:
     Returns:
         稼働中セッション名の集合。
     """
-    stripped = output.strip()
+    stripped = _strip_colab_notices(output).strip()
     if not stripped:
         return set()
 
@@ -108,6 +112,8 @@ def parse_sessions(output: str) -> set[str]:
         if not clean:
             continue
         lower = clean.lower()
+        if lower.startswith("[colab]"):
+            continue
         if any(marker in lower for marker in _NO_SESSION_MARKERS):
             continue
         if clean.startswith(("-", "=")) or lower.startswith(("name ", "session", "id ")):

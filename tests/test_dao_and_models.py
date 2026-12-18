@@ -27,9 +27,7 @@ from colab_cli_comfyui_runner.models import (
 )
 
 
-def test_tc_l1_101_atomic_write_fault_injection_and_cleanup(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_tc_l1_101_atomic_write_fault_injection_and_cleanup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """TC-L1-101: os.replace失敗時に既存ファイルが無傷で、.tmpファイルが清掃されること。"""
     target = tmp_path / "logs" / "batch.json"
     atomic_write_json(target, {"status": "original"})
@@ -184,14 +182,25 @@ def test_cli_parsers_and_dynamic_ssh_options(tmp_path: Path) -> None:
     assert parse_cu_usage('{"remaining_cu": 185.5}') == 185.5
     assert parse_cu_usage("Remaining compute units: 142.25 CU") == 142.25
     assert (
-        parse_cu_usage("Current balance: 600.00 compute units\nUsage rate: 0.00/hr\nActive assignments: 0\n")
-        == 600.0
+        parse_cu_usage("Current balance: 600.00 compute units\nUsage rate: 0.00/hr\nActive assignments: 0\n") == 600.0
     )
     with pytest.raises(PreflightCuError):
         parse_cu_usage("")
 
     assert parse_sessions("No active sessions.") == set()
     assert parse_sessions("[colab] No active sessions found on server.\n") == set()
+    assert (
+        parse_sessions(
+            "[colab] A new version of Colab CLI is available: 0.8.1 (current: 0.8.0)\n"
+            "[colab] Run 'colab update' to update.\n"
+            "[colab] To silence this check, set enable_update_check: false\n\n"
+            "[colab] No active sessions found on server.\n"
+        )
+        == set()
+    )
+    assert parse_sessions(
+        '[colab] A new version of Colab CLI is available: 0.8.1 (current: 0.8.0)\n[{"name": "ccr-1"}]\n'
+    ) == {"ccr-1"}
     assert parse_sessions('[{"name": "ccr-1"}, {"name": "ccr-2"}]') == {"ccr-1", "ccr-2"}
     assert parse_sessions("NAME   GPU\nccr-1 A100\n") == {"ccr-1"}
 

@@ -1,0 +1,611 @@
+{
+  "115": {
+    "inputs": {
+      "aspect_ratio": "16:9 (Widescreen)",
+      "megapixels": 0.4,
+      "multiple": 32
+    },
+    "class_type": "ResolutionSelector",
+    "_meta": {
+      "title": "Resolution Selector (Size)",
+      "cnr_id": "comfy-core",
+      "ver": "0.33.0"
+    }
+  },
+  "119": {
+    "inputs": {
+      "vae_name": "minimax_h3_video_vae_int8_convrot.safetensors"
+    },
+    "class_type": "VAELoader",
+    "_meta": {
+      "title": "VAEを読み込む",
+      "cnr_id": "comfy-core",
+      "ver": "0.33.0"
+    }
+  },
+  "120": {
+    "inputs": {
+      "vae_name": "minimax_h3_audio_vae_fp32.safetensors"
+    },
+    "class_type": "VAELoader",
+    "_meta": {
+      "title": "VAEを読み込む",
+      "cnr_id": "comfy-core",
+      "ver": "0.33.0"
+    }
+  },
+  "121": {
+    "inputs": {
+      "samples": [
+        "125",
+        0
+      ],
+      "vae": [
+        "120",
+        0
+      ]
+    },
+    "class_type": "VAEDecodeAudio",
+    "_meta": {
+      "title": "VAEデコード音声",
+      "cnr_id": "comfy-core",
+      "ver": "0.33.0"
+    }
+  },
+  "122": {
+    "inputs": {
+      "samples": [
+        "125",
+        0
+      ],
+      "vae": [
+        "119",
+        0
+      ]
+    },
+    "class_type": "VAEDecode",
+    "_meta": {
+      "title": "VAEデコード",
+      "cnr_id": "comfy-core",
+      "ver": "0.33.0"
+    }
+  },
+  "123": {
+    "inputs": {
+      "sampler_name": "res_multistep"
+    },
+    "class_type": "KSamplerSelect",
+    "_meta": {
+      "title": "Kサンプラー選択",
+      "cnr_id": "comfy-core",
+      "ver": "0.33.0"
+    }
+  },
+  "124": {
+    "inputs": {
+      "scheduler": "simple",
+      "steps": [
+        "142",
+        0
+      ],
+      "denoise": 1,
+      "model": [
+        "127",
+        0
+      ]
+    },
+    "class_type": "BasicScheduler",
+    "_meta": {
+      "title": "基本スケジューラー",
+      "cnr_id": "comfy-core",
+      "ver": "0.33.0"
+    }
+  },
+  "125": {
+    "inputs": {
+      "noise": [
+        "129",
+        0
+      ],
+      "guider": [
+        "126",
+        0
+      ],
+      "sampler": [
+        "123",
+        0
+      ],
+      "sigmas": [
+        "124",
+        0
+      ],
+      "latent_image": [
+        "136",
+        1
+      ]
+    },
+    "class_type": "SamplerCustomAdvanced",
+    "_meta": {
+      "title": "カスタムサンプラー（高度）",
+      "cnr_id": "comfy-core",
+      "ver": "0.33.0"
+    }
+  },
+  "126": {
+    "inputs": {
+      "model": [
+        "141",
+        0
+      ],
+      "conditioning": [
+        "136",
+        0
+      ]
+    },
+    "class_type": "BasicGuider",
+    "_meta": {
+      "title": "基本ガイダー",
+      "cnr_id": "comfy-core",
+      "ver": "0.33.0"
+    }
+  },
+  "127": {
+    "inputs": {
+      "unet_name": "minimax_h3_ref2va_pruned_int8_convrot.safetensors",
+      "weight_dtype": "default"
+    },
+    "class_type": "UNETLoader",
+    "_meta": {
+      "title": "拡散モデルを読み込む",
+      "cnr_id": "comfy-core",
+      "ver": "0.33.0"
+    }
+  },
+  "128": {
+    "inputs": {
+      "clip_name": "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+      "type": "minimax",
+      "device": "default"
+    },
+    "class_type": "CLIPLoader",
+    "_meta": {
+      "title": "CLIPを読み込む",
+      "cnr_id": "comfy-core",
+      "ver": "0.33.0"
+    }
+  },
+  "129": {
+    "inputs": {
+      "noise_seed": 148096032077131
+    },
+    "class_type": "RandomNoise",
+    "_meta": {
+      "title": "ランダムノイズ",
+      "cnr_id": "comfy-core",
+      "ver": "0.33.0"
+    }
+  },
+  "131": {
+    "inputs": {
+      "expression": "max(5, round(a * 24)) + (5 - (max(5, round(a * 24)) % 17)) % 17",
+      "values.a": [
+        "132",
+        0
+      ]
+    },
+    "class_type": "ComfyMathExpression",
+    "_meta": {
+      "title": "数式",
+      "cnr_id": "comfy-core",
+      "ver": "0.33.0"
+    }
+  },
+  "132": {
+    "inputs": {
+      "value": 5
+    },
+    "class_type": "PrimitiveFloat",
+    "_meta": {
+      "title": "Float (Duration)",
+      "cnr_id": "comfy-core",
+      "ver": "0.33.0"
+    }
+  },
+  "136": {
+    "inputs": {
+      "prompt": [
+        "138",
+        0
+      ],
+      "width": [
+        "115",
+        0
+      ],
+      "height": [
+        "115",
+        1
+      ],
+      "length": [
+        "131",
+        1
+      ],
+      "ref_image_size": "match",
+      "clip": [
+        "165",
+        1
+      ],
+      "vae": [
+        "119",
+        0
+      ],
+      "audio_vae": [
+        "120",
+        0
+      ],
+      "ref_images.ref_image_0": [
+        "168",
+        0
+      ],
+      "ref_images.ref_image_1": [
+        "169",
+        0
+      ],
+      "ref_images.ref_image_2": [
+        "170",
+        0
+      ],
+      "ref_images.ref_image_3": [
+        "171",
+        0
+      ]
+    },
+    "class_type": "MiniMaxH3ReferenceToVideo",
+    "_meta": {
+      "title": "MiniMax H3 リファレンスから動画へ",
+      "cnr_id": "comfy-core",
+      "ver": "0.33.0"
+    }
+  },
+  "138": {
+    "inputs": {
+      "value": "subject_definitions:\n<Subject 1> is the woman shown across <Picture 1> (front face), <Picture 2> (three-quarter face), and <Picture 3> (side profile), with the exact body proportions and bust/waist/hip silhouette of <Picture 4>. She is wearing the exact outfit, fabric texture, colors, hosiery, and footwear shown in <Picture 5>.\n\nsummary:\nVertical 9:16 medium full shot of <Subject 1> dressed in the exact outfit from <Picture 5> inside the environment of <Picture 6>. She moves gracefully, turning her head and posing smoothly with natural breathing, blinking, and fluid fabric motion while preserving her multi-angle facial identity (<Picture 1>, <Picture 2>, <Picture 3>) and body silhouette (<Picture 4>).\n\nretention_analysis:\n<Subject 1>: preserved - identical facial identity, hairstyle, bangs, and body proportions from <Picture 1>, <Picture 2>, <Picture 3>, and <Picture 4>, completely replacing the swimwear in <Picture 4> with the outfit from <Picture 5>.\n<Picture 5>: fully_preserved - exact outfit worn by <Subject 1>.\n<Picture 6>: fully_preserved - full-frame background environment and lighting.\n\ndetailed_description:\nA photorealistic cinematic live-action video in vertical 9:16 framing inside the room/location shown in <Picture 6>. <Subject 1> stands smoothly facing forward, turns slightly toward a three-quarter angle showing her facial profile and hairstyle cleanly, and smiles gently toward the camera with natural hair and fabric movement. Audio: strictly no background music, only subtle room ambience, soft fabric rustling, and gentle natural breathing."
+    },
+    "class_type": "PrimitiveStringMultiline",
+    "_meta": {
+      "title": "Your Ref2VA Prompt (<Picture 1..4>=CharProfile, <Picture 5>=衣装, <Picture 6>=背景)",
+      "cnr_id": "comfy-core",
+      "ver": "0.33.0"
+    }
+  },
+  "141": {
+    "inputs": {
+      "switch": [
+        "146",
+        0
+      ],
+      "on_false": [
+        "165",
+        0
+      ],
+      "on_true": [
+        "145",
+        0
+      ]
+    },
+    "class_type": "ComfySwitchNode",
+    "_meta": {
+      "title": "If/Else Switch (model)",
+      "cnr_id": "comfy-core",
+      "ver": "0.33.0"
+    }
+  },
+  "142": {
+    "inputs": {
+      "switch": [
+        "146",
+        0
+      ],
+      "on_false": [
+        "143",
+        0
+      ],
+      "on_true": [
+        "144",
+        0
+      ]
+    },
+    "class_type": "ComfySwitchNode",
+    "_meta": {
+      "title": "If/Else Switch (Steps)",
+      "cnr_id": "comfy-core",
+      "ver": "0.33.0"
+    }
+  },
+  "143": {
+    "inputs": {
+      "value": 20
+    },
+    "class_type": "PrimitiveInt",
+    "_meta": {
+      "title": "Int (Full)",
+      "cnr_id": "comfy-core",
+      "ver": "0.33.0"
+    }
+  },
+  "144": {
+    "inputs": {
+      "value": 4
+    },
+    "class_type": "PrimitiveInt",
+    "_meta": {
+      "title": "Int (Lightning LoRA)",
+      "cnr_id": "comfy-core",
+      "ver": "0.33.0"
+    }
+  },
+  "145": {
+    "inputs": {
+      "lora_name": "minimax_h3_ref2v_turbo_4step_v0.1_comfyui_bf16.safetensors",
+      "strength_model": 1,
+      "model": [
+        "165",
+        0
+      ]
+    },
+    "class_type": "LoraLoaderModelOnly",
+    "_meta": {
+      "title": "LoRAローダーモデルのみ",
+      "cnr_id": "comfy-core",
+      "ver": "0.33.0"
+    }
+  },
+  "146": {
+    "inputs": {
+      "value": true
+    },
+    "class_type": "PrimitiveBoolean",
+    "_meta": {
+      "title": "Turbo 4-Step LoRA ON/OFF (True: 4step / False: 20step)",
+      "cnr_id": "comfy-core",
+      "ver": "0.33.0"
+    }
+  },
+  "164": {
+    "inputs": {
+      "image": "charprofile.png"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "【入力1】CharProfile シート (Mode0 1408x896 自動4面切出)"
+    }
+  },
+  "165": {
+    "inputs": {
+      "PowerLoraLoaderHeaderWidget": {
+        "type": "PowerLoraLoaderHeaderWidget"
+      },
+      "lora_1": {
+        "on": false,
+        "lora": "Your_Character_LoRA_Here.safetensors",
+        "strength": 1
+      },
+      "➕ Add Lora": "",
+      "model": [
+        "127",
+        0
+      ],
+      "clip": [
+        "128",
+        0
+      ]
+    },
+    "class_type": "Power Lora Loader (rgthree)",
+    "_meta": {
+      "title": "Power Lora Loader (rgthree)",
+      "cnr_id": "rgthree-comfy",
+      "ver": "6b76ee6f2c5a007710b5a16f97c94330d6ecc871"
+    }
+  },
+  "166": {
+    "inputs": {
+      "image": [
+        "164",
+        0
+      ]
+    },
+    "class_type": "GetImageSize",
+    "_meta": {
+      "title": "📏 CharProfile サイズ取得",
+      "cnr_id": "comfy-core",
+      "ver": "0.33.0"
+    }
+  },
+  "167": {
+    "inputs": {
+      "outputs": {
+        "outputs": [
+          "INT",
+          "INT",
+          "INT",
+          "INT",
+          "INT",
+          "INT",
+          "INT",
+          "INT",
+          "INT",
+          "INT",
+          "INT",
+          "INT",
+          "INT",
+          "INT",
+          "INT",
+          "INT"
+        ]
+      },
+      "code": "w = int(a) if a else 0\nh = int(b) if b else 0\nif w == 1408 and h == 896:\n    # Mode 0 (1408x896): Front Face, 45-deg Face, Side Face, Side Full-Body\n    res = (\n        786, 0, 282, 400,\n        1095, 0, 313, 400,\n        786, 452, 284, 400,\n        284, 0, 240, 896,\n    )\nelif w == 1024 and h == 1024:\n    # Mode 1 (1024x1024): 2x2 face sheet\n    res = (\n        0, 0, 512, 512,\n        512, 0, 512, 512,\n        0, 512, 512, 512,\n        512, 512, 512, 512,\n    )\nelif w == 1344 and h == 832:\n    # Mode 4 (1344x832): 3-view + right headshot\n    res = (\n        960, 0, 384, 832,\n        0, 0, 320, 832,\n        320, 0, 320, 832,\n        640, 0, 320, 832,\n    )\nelse:\n    res = (0, 0, w, h, 0, 0, w, h, 0, 0, w, h, 0, 0, w, h)\nreturn res",
+      "a": [
+        "166",
+        0
+      ],
+      "b": [
+        "166",
+        1
+      ]
+    },
+    "class_type": "Power Puter (rgthree)",
+    "_meta": {
+      "title": "📐 CharProfile 多面切出座標",
+      "cnr_id": "rgthree-comfy",
+      "ver": "2c5342a8cb0eaecaabf61435a5f37dd594c510ba"
+    }
+  },
+  "168": {
+    "inputs": {
+      "width": [
+        "167",
+        2
+      ],
+      "height": [
+        "167",
+        3
+      ],
+      "x": [
+        "167",
+        0
+      ],
+      "y": [
+        "167",
+        1
+      ],
+      "image": [
+        "164",
+        0
+      ]
+    },
+    "class_type": "ImageCrop",
+    "_meta": {
+      "title": "✂️ 正面顔 (<Picture 1>)",
+      "cnr_id": "comfy-core",
+      "ver": "0.33.0"
+    }
+  },
+  "169": {
+    "inputs": {
+      "width": [
+        "167",
+        6
+      ],
+      "height": [
+        "167",
+        7
+      ],
+      "x": [
+        "167",
+        4
+      ],
+      "y": [
+        "167",
+        5
+      ],
+      "image": [
+        "164",
+        0
+      ]
+    },
+    "class_type": "ImageCrop",
+    "_meta": {
+      "title": "✂️ 斜め45°顔 (<Picture 2>)",
+      "cnr_id": "comfy-core",
+      "ver": "0.33.0"
+    }
+  },
+  "170": {
+    "inputs": {
+      "width": [
+        "167",
+        10
+      ],
+      "height": [
+        "167",
+        11
+      ],
+      "x": [
+        "167",
+        8
+      ],
+      "y": [
+        "167",
+        9
+      ],
+      "image": [
+        "164",
+        0
+      ]
+    },
+    "class_type": "ImageCrop",
+    "_meta": {
+      "title": "✂️ 横顔/3-4 (<Picture 3>)",
+      "cnr_id": "comfy-core",
+      "ver": "0.33.0"
+    }
+  },
+  "171": {
+    "inputs": {
+      "width": [
+        "167",
+        14
+      ],
+      "height": [
+        "167",
+        15
+      ],
+      "x": [
+        "167",
+        12
+      ],
+      "y": [
+        "167",
+        13
+      ],
+      "image": [
+        "164",
+        0
+      ]
+    },
+    "class_type": "ImageCrop",
+    "_meta": {
+      "title": "✂️ 側面体型 (<Picture 4>)",
+      "cnr_id": "comfy-core",
+      "ver": "0.33.0"
+    }
+  },
+  "174": {
+    "inputs": {
+      "frame_rate": 24,
+      "loop_count": 0,
+      "filename_prefix": "MiniMax_H3_Ref2VA_CharProfile",
+      "format": "video/h264-mp4",
+      "pix_fmt": "yuv420p",
+      "crf": 12,
+      "save_metadata": false,
+      "trim_to_audio": false,
+      "pingpong": false,
+      "save_output": true,
+      "images": [
+        "122",
+        0
+      ],
+      "audio": [
+        "121",
+        0
+      ]
+    },
+    "class_type": "VHS_VideoCombine",
+    "_meta": {
+      "title": "Video Combine 🎥🅥🅗🅢",
+      "cnr_id": "comfyui-videohelpersuite",
+      "aux_id": "Kosinkadink/ComfyUI-VideoHelperSuite",
+      "ver": "4ee72c065db22c9d96c2427954dc69e7b908444b"
+    }
+  }
+}

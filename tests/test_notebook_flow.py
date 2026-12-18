@@ -484,3 +484,36 @@ def test_minimax_h3_manifest_templates_validate_and_inject() -> None:
     assert injected_ref2va["164"]["inputs"]["image"] == "drive_assets/charprofile.png"
     assert injected_ref2va["172"]["inputs"]["image"] == "drive_assets/costume.png"
     assert injected_ref2va["173"]["inputs"]["image"] == "drive_assets/background.png"
+
+
+def test_minimax_h3_ref2va_char_real_api_manifest_and_batch() -> None:
+    """実機出力 workflow_api.json と model_manifest.json / batch JSON の整合と非破壊注入を検証する。"""
+    from colab_cli_comfyui_runner.models import BatchSpec, ModelManifest
+    from colab_cli_comfyui_runner.workflow import inject_workflow_params, resolve_job_parameters
+
+    model_dir = REPO_ROOT / "workflows" / "minimax_h3_ref2va_char"
+    manifest = ModelManifest.from_dict(
+        json.loads((model_dir / "model_manifest.json").read_text("utf-8")),
+        expected_model_name="minimax_h3_ref2va_char",
+    )
+    api_tpl = json.loads((model_dir / manifest.workflow_template_path).read_text("utf-8"))
+    batch = BatchSpec.from_dict(
+        json.loads((REPO_ROOT / "batches" / "minimax_h3_ref2va_char_input.json").read_text("utf-8")),
+        duration_bounds=manifest.duration_bounds,
+    )
+    params = resolve_job_parameters(batch.jobs[0], manifest, seed_generator=lambda: 99)
+    injected = inject_workflow_params(
+        api_tpl,
+        manifest,
+        batch.jobs[0],
+        batch_id=batch.batch_id,
+        resolved_params=params,
+        uploaded_local_assets={},
+    )
+    assert injected["138"]["inputs"]["value"] == batch.jobs[0].prompt
+    assert injected["132"]["inputs"]["value"] == 5
+    assert injected["129"]["inputs"]["noise_seed"] == 99
+    assert injected["164"]["inputs"]["image"] == "drive_assets/charprofile.png"
+    assert injected["174"]["inputs"]["filename_prefix"] == "minimax_h3_ref2va_char/h3_ref2va_char_001/ref2va_char_001"
+    assert "172" not in injected
+    assert "173" not in injected
