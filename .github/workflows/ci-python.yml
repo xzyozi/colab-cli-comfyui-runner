@@ -77,3 +77,10 @@ jobs:
             fi
             exit $exit_code
           }
+
+      - name: Upload flow report artifact
+        if: always() && hashFiles('docs/analysis/minimax_h3_flow_and_data_report.html') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: minimax-h3-flow-report
+          path: docs/analysis/minimax_h3_flow_and_data_report.html
