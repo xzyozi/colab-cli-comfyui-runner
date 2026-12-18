@@ -544,6 +544,30 @@ HIGH_TIER_VM_PROFILES: tuple[tuple[str, bool], ...] = (
 )
 
 
+def parse_vm_profiles(raw: str) -> tuple[tuple[str, bool], ...]:
+    """カンマ区切りの `GPU[:hm]` 指定を `(gpu, high_mem)` タプル配列へ変換する。"""
+    profiles: list[tuple[str, bool]] = []
+    for token in raw.split(","):
+        item = token.strip()
+        if not item:
+            continue
+        gpu_part, sep, mem_part = item.partition(":")
+        gpu = gpu_part.strip().upper()
+        if not gpu:
+            raise JobValidationError(f"vm_profiles の形式が不正です: {raw!r}")
+        high_mem = False
+        if sep:
+            normalized_mem = mem_part.strip().lower()
+            if normalized_mem in ("hm", "high", "high-mem", "high_mem"):
+                high_mem = True
+            elif normalized_mem not in ("std", "standard"):
+                raise JobValidationError(f"vm_profiles のメモリ形状指定が不正です: {item!r}")
+        profiles.append((gpu, high_mem))
+    if not profiles:
+        raise JobValidationError("vm_profiles には1つ以上の候補を指定してください。")
+    return tuple(profiles)
+
+
 @dataclass(frozen=True)
 class BatchRunRequestDto:
     """`F-005` CLI起動入力 DTO。"""

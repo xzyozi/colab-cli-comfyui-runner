@@ -24,6 +24,7 @@ from colab_cli_comfyui_runner.models import (
     CuUsageRecord,
     ExecutionLock,
     ModelManifest,
+    parse_vm_profiles,
 )
 
 
@@ -252,3 +253,17 @@ def test_default_is_pid_alive_and_lock_edge_cases(tmp_path: Path) -> None:
         )
     )
     assert lock_path.exists()
+
+
+def test_parse_vm_profiles() -> None:
+    """`--vm-profiles` パースと不正値の拒否を検証する。"""
+    assert parse_vm_profiles("A100,G4,a100:hm,H100:std") == (
+        ("A100", False),
+        ("G4", False),
+        ("A100", True),
+        ("H100", False),
+    )
+    with pytest.raises(JobValidationError):
+        parse_vm_profiles("  , ")
+    with pytest.raises(JobValidationError):
+        parse_vm_profiles("A100:unknown")

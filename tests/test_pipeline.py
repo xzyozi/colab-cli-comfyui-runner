@@ -66,6 +66,7 @@ def test_tc_l1_002_and_003_order_session_recording_and_delivery(sample_workspace
     assert summary.final_status == "completed"
     assert observed_lock_sessions and observed_lock_sessions[0] is not None
     assert [c[0] for c in colab.calls[:4]] == ["sessions", "usage", "new", "drivemount"]
+    assert [c[0] for c in ssh.calls] == ["deliver", "setup", "tunnel"]
     assert [f.name for f in ssh.delivered_files] == ["setup.sh", "requirements.txt", "nodes.txt"]
 
     # Driveモデル欠落時は ERR-SETUP-DRIVE-MISSING かつ必ず colab stop が呼ばれること

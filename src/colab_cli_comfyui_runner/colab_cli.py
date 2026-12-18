@@ -27,7 +27,7 @@ _CU_LABEL_RE = re.compile(r"(?i)(?:remaining|balance|available|compute\s*units?|
 _NUMBER_RE = re.compile(r"([0-9]+(?:\.[0-9]+)?)")
 _NO_SESSION_MARKERS = ("no active", "no running", "no sessions", "none", "0 sessions")
 _SSH_429_MARKERS = ("Already-active SSH session", "HTTP 429", "SSH session limit reached")
-_SSH_MAX_ATTEMPTS = 3
+_SSH_MAX_ATTEMPTS = 5
 _SSH_429_RETRY_DELAY_SEC = 3.0
 
 

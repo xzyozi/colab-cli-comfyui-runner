@@ -11,7 +11,7 @@ from pathlib import Path
 import sys
 
 from colab_cli_comfyui_runner.errors import CcrBaseError
-from colab_cli_comfyui_runner.models import BatchRunRequestDto
+from colab_cli_comfyui_runner.models import HIGH_TIER_VM_PROFILES, BatchRunRequestDto, parse_vm_profiles
 from colab_cli_comfyui_runner.pipeline import run_batch_pipeline
 
 
@@ -72,6 +72,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=Path.cwd(),
         help="プロジェクトルートディレクトリ (既定: カレントディレクトリ)",
     )
+    parser.add_argument(
+        "--vm-profiles",
+        default=None,
+        help="試行するGPUプロファイル優先順 (例: A100,G4,A100:hm)",
+    )
     return parser
 
 
@@ -87,6 +92,7 @@ def main(argv: list[str] | None = None) -> int:
     _configure_logging()
     args = build_parser().parse_args(argv)
     try:
+        vm_profiles = parse_vm_profiles(args.vm_profiles) if args.vm_profiles else HIGH_TIER_VM_PROFILES
         request = BatchRunRequestDto(
             batch_spec_path=args.batch,
             dry_run=args.dry_run,
@@ -95,6 +101,7 @@ def main(argv: list[str] | None = None) -> int:
             drive_root=args.drive_root,
             ssh_key_path=args.ssh_key,
             base_dir=args.base_dir.resolve(),
+            vm_profiles=vm_profiles,
         )
         summary = run_batch_pipeline(request)
     except CcrBaseError as exc:

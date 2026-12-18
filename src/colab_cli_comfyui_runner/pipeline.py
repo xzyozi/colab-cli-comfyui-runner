@@ -173,6 +173,7 @@ def provision_vm_and_tunnel(
     colab: ColabCliRunner,
     ssh: SshTransport,
     vm_profiles: Sequence[tuple[str, bool]] = HIGH_TIER_VM_PROFILES,
+    start_tunnel: bool = True,
 ) -> tuple[VmSessionDto, ExecutionLock]:
     """`F-002`: `colab new` 直前にロックへ `session_name` を記録し、VM起動・Driveマウント・SSH転送を行う。
 
@@ -220,7 +221,9 @@ def provision_vm_and_tunnel(
         raise last_exc
 
     colab.drivemount(session_name)
-    tunnel = ssh.start_tunnel(session_name, ssh_key_path, local_port=local_port, remote_port=8188)
+    tunnel = (
+        ssh.start_tunnel(session_name, ssh_key_path, local_port=local_port, remote_port=8188) if start_tunnel else None
+    )
     return (
         VmSessionDto(
             session_name=session_name,
@@ -237,13 +240,21 @@ def deliver_and_restore_env(
     *,
     ssh: SshTransport,
     api_client: ComfyApiClient,
-) -> None:
-    """`F-003`: `setup.sh` とモデル固有依存定義をVMへ配送・実行し、ComfyUI起動を待機する。
+    local_port: int | None = None,
+) -> TunnelHandle | None:
+    """`F-003`: `setup.sh` とモデル固有依存定義をVMへ配送・実行し、必要に応じてSSH転送を開通しComfyUI起動を待機する。
+
+    `google-colab-cli` は単一ランタイムへの同時 `colab ssh` 接続を拒否 (HTTP 429) するため、
+    `deliver_files` / `run_remote_setup` 完了後にポート転送トンネルを開く。
 
     Args:
         payload: VM配送入力DTO。
         ssh: SSHトランスポート Seam。
         api_client: ComfyUI APIクライアント Seam。
+        local_port: 配送後に確立するローカル転送ポート（省略時はトンネルを開かない）。
+
+    Returns:
+        確立された `TunnelHandle`（`local_port` 省略時は `None`）。
     """
     files_to_send = [payload.setup_script_path, *payload.dependency_files]
     ssh.deliver_files(payload.session_name, payload.ssh_key_path, files_to_send)
@@ -254,7 +265,16 @@ def deliver_and_restore_env(
         drive_root=payload.drive_root,
         required_drive_assets=payload.required_drive_assets,
     )
+    tunnel: TunnelHandle | None = None
+    if local_port is not None:
+        tunnel = ssh.start_tunnel(
+            payload.session_name,
+            payload.ssh_key_path,
+            local_port=local_port,
+            remote_port=8188,
+        )
     api_client.wait_ready()
+    return tunnel
 
 
 def _upload_with_retry(api_client: ComfyApiClient, local_path: Path) -> str:
@@ -572,6 +592,7 @@ def run_batch_pipeline(
             colab=colab_runner,
             ssh=ssh_transport,
             vm_profiles=request.vm_profiles,
+            start_tunnel=False,
         )
         tunnel_handle = vm_session.tunnel_handle
 
@@ -579,7 +600,7 @@ def run_batch_pipeline(
         atomic_write_json(log_path, exec_log.to_dict())
         api_client = client_factory(request.local_port)
         model_dir = request.base_dir / "workflows" / batch_spec.model_name
-        deliver_and_restore_env(
+        tunnel_handle = deliver_and_restore_env(
             EnvDeliveryPayloadDto(
                 session_name=session_name,
                 ssh_key_path=preflight.ssh_key_path,
@@ -591,6 +612,7 @@ def run_batch_pipeline(
             ),
             ssh=ssh_transport,
             api_client=api_client,
+            local_port=request.local_port,
         )
 
         exec_log.status = "running"
