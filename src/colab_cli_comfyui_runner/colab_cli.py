@@ -29,6 +29,8 @@ _NO_SESSION_MARKERS = ("no active", "no running", "no sessions", "none", "0 sess
 _SSH_429_MARKERS = ("Already-active SSH session", "HTTP 429", "SSH session limit reached")
 _SSH_MAX_ATTEMPTS = 5
 _SSH_429_RETRY_DELAY_SEC = 3.0
+_DRIVEMOUNT_MAX_ATTEMPTS = 2
+_DRIVEMOUNT_RETRY_DELAY_SEC = 5.0
 
 
 def _is_ssh_429(stderr_text: str) -> bool:
@@ -331,6 +333,7 @@ class SubprocessColabCliRunner:
 
         初回または Drive 権限再承認が必要な場合、`colab drivemount` が対話端末に
         認可 URL と Enter 待ちプロンプトを出すため標準入出力を捕捉せず継承する。
+        VM起動直後のカーネルWebSocket一時切断 (`Connection was lost.`) に備え最大1回再試行する。
 
         Args:
             session_name: 対象セッション名。
@@ -339,8 +342,20 @@ class SubprocessColabCliRunner:
         Raises:
             VmProvisionError: マウントに失敗した場合。
         """
-        proc = self._run(["drivemount", "-s", session_name], timeout_sec=timeout_sec, capture_output=False)
-        if proc.returncode != 0:
+        for attempt in range(1, _DRIVEMOUNT_MAX_ATTEMPTS + 1):
+            proc = self._run(["drivemount", "-s", session_name], timeout_sec=timeout_sec, capture_output=False)
+            if proc.returncode == 0:
+                return
+            if attempt < _DRIVEMOUNT_MAX_ATTEMPTS:
+                logger.warning(
+                    "colab drivemount が非ゼロ終了 (code=%d) したため %.1f秒後に再試行します (%d/%d)。",
+                    proc.returncode,
+                    _DRIVEMOUNT_RETRY_DELAY_SEC,
+                    attempt,
+                    _DRIVEMOUNT_MAX_ATTEMPTS,
+                )
+                time.sleep(_DRIVEMOUNT_RETRY_DELAY_SEC)
+                continue
             stderr_msg = (proc.stderr or "").strip()
             raise VmProvisionError(
                 f"colab drivemount が失敗しました (session={session_name}, code={proc.returncode}): {stderr_msg}"

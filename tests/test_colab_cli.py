@@ -51,6 +51,7 @@ def test_subprocess_colab_cli_runner_success_and_errors(monkeypatch: pytest.Monk
     assert recorded[4][0] == ["colab", "stop", "-s", "ccr-1"]
 
     # 非ゼロ終了コード時の例外種別確認（capture_output=False時のstderr=None含む）
+    monkeypatch.setattr("colab_cli_comfyui_runner.colab_cli._DRIVEMOUNT_RETRY_DELAY_SEC", 0.0)
     monkeypatch.setattr(
         "colab_cli_comfyui_runner.colab_cli.subprocess.run",
         lambda cmd, **kw: subprocess.CompletedProcess(
@@ -70,6 +71,18 @@ def test_subprocess_colab_cli_runner_success_and_errors(monkeypatch: pytest.Monk
         runner.drivemount("ccr-1")
     with pytest.raises(VmProvisionError):
         runner.stop_session("ccr-1")
+
+    # drivemount 1回目失敗 -> 2回目成功時のリトライ確認
+    dm_attempts = {"count": 0}
+
+    def _flaky_drivemount(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        dm_attempts["count"] += 1
+        code = 1 if dm_attempts["count"] == 1 else 0
+        return subprocess.CompletedProcess(args=cmd, returncode=code, stdout=None, stderr=None)
+
+    monkeypatch.setattr("colab_cli_comfyui_runner.colab_cli.subprocess.run", _flaky_drivemount)
+    runner.drivemount("ccr-1")
+    assert dm_attempts["count"] == 2
 
     # TimeoutExpired 時の例外変換確認
     def _timeout(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
