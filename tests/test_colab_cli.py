@@ -310,7 +310,7 @@ def test_is_local_port_open_closed_port() -> None:
 
 
 def test_open_ssh_transport_retries_on_429(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """HTTP 429 (Already-active SSH session) 発生時は最大3回まで待機リトライすること。"""
+    """HTTP 429 (Already-active SSH session) 発生時は待機後に `--force` 付きでリトライすること。"""
     key = tmp_path / "id_ed25519"
     key.write_text("KEY", encoding="utf-8")
     transport = OpenSshTransport()
@@ -321,10 +321,18 @@ def test_open_ssh_transport_retries_on_429(tmp_path: Path, monkeypatch: pytest.M
         _FakePopen(exit_code=255, stderr_text="[colab] Already-active SSH session (HTTP 429)"),
         _FakePopen(exit_code=None),
     ]
-    monkeypatch.setattr("colab_cli_comfyui_runner.colab_cli.subprocess.Popen", lambda *_a, **_kw: popens.pop(0))
+    recorded_cmds: list[list[str]] = []
+
+    def _fake_popen(cmd: list[str], **_kw: Any) -> _FakePopen:
+        recorded_cmds.append(cmd)
+        return popens.pop(0)
+
+    monkeypatch.setattr("colab_cli_comfyui_runner.colab_cli.subprocess.Popen", _fake_popen)
     monkeypatch.setattr("colab_cli_comfyui_runner.colab_cli._is_local_port_open", lambda _p: True)
 
     handle = transport.start_tunnel("ccr-1", key, timeout_sec=5)
     handle.close()
     assert len(sleeps) == 1
     assert popens == []
+    assert not any("--force" in arg for arg in recorded_cmds[0])
+    assert any("ProxyCommand=colab ssh --proxy-mode --force -s ccr-1" in arg for arg in recorded_cmds[1])

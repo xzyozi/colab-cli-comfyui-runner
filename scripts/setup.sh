@@ -144,10 +144,15 @@ if [[ -d "${DRIVE_BASE}/input" ]]; then
   ln -sfn "${DRIVE_BASE}/input" "${COMFY_DIR}/input/drive_assets"
 fi
 
-# 既にポート待ち受け中であれば再起動せず維持、未起動ならバックグラウンド起動
+# 既にポート待ち受け中であれば再起動せず維持、未起動ならバックグラウンド起動（sshdから切り離し）
 if ! pgrep -f "main.py.*--port ${COMFY_PORT}" >/dev/null 2>&1; then
-  nohup python3 "${COMFY_DIR}/main.py" --listen 127.0.0.1 --port "${COMFY_PORT}" \
-    > /tmp/comfyui.log 2>&1 < /dev/null &
+  if command -v setsid >/dev/null 2>&1; then
+    setsid -f python3 "${COMFY_DIR}/main.py" --listen 127.0.0.1 --port "${COMFY_PORT}" \
+      > /tmp/comfyui.log 2>&1 < /dev/null
+  else
+    nohup python3 "${COMFY_DIR}/main.py" --listen 127.0.0.1 --port "${COMFY_PORT}" \
+      > /tmp/comfyui.log 2>&1 < /dev/null &
+  fi
 fi
 
 echo "Setup complete for model=${MODEL_NAME}"

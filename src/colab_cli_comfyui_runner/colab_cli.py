@@ -189,19 +189,21 @@ def parse_sessions(output: str) -> set[str]:
     return sessions
 
 
-def build_ssh_options(session_name: str, ssh_key_path: Path) -> list[str]:
+def build_ssh_options(session_name: str, ssh_key_path: Path, *, force: bool = False) -> list[str]:
     """動的 `session_name` と秘密鍵絶対パスから OpenSSH オプション配列を生成する。
 
     Args:
         session_name: Colab セッション名。
         ssh_key_path: `ed25519` 秘密鍵のパス（ログ出力禁止）。
+        force: 既存の残存SSHセッションを強制解放 (`--force`) して接続するかどうか。
 
     Returns:
         `ssh` / `scp` に渡す `-o ...` オプションのリスト。
     """
     abs_key = str(ssh_key_path.expanduser().resolve())
     null_hosts = "NUL" if sys.platform == "win32" else "/dev/null"
-    proxy_cmd = f'colab ssh --proxy-mode -s {session_name} -i "{abs_key}"'
+    force_arg = " --force" if force else ""
+    proxy_cmd = f'colab ssh --proxy-mode{force_arg} -s {session_name} -i "{abs_key}"'
     return [
         "-i",
         abs_key,
@@ -575,12 +577,12 @@ class OpenSshTransport:
     @classmethod
     def _run_ssh_with_429_retry(
         cls,
-        cmd: list[str],
+        cmd_factory: Callable[[bool], list[str]],
         *,
         timeout_sec: int,
         input_bytes: bytes | None = None,
     ) -> subprocess.CompletedProcess[Any]:
-        """SSH / SCP コマンドを実行し、HTTP 429 (セッション解放ラグ) 時のみ最大3回リトライする。"""
+        """SSH / SCP コマンドを実行し、HTTP 429 時は `--force` 付きで待機リトライする。"""
         run_kwargs: dict[str, Any] = {
             "capture_output": True,
             "timeout": timeout_sec,
@@ -594,13 +596,14 @@ class OpenSshTransport:
             run_kwargs["errors"] = "replace"
 
         for attempt in range(1, _SSH_MAX_ATTEMPTS + 1):
+            cmd = cmd_factory(attempt > 1)
             proc = subprocess.run(cmd, **run_kwargs)
             if proc.returncode == 0:
                 return proc
             stderr_text = cls._decode_stderr(proc.stderr)
             if attempt < _SSH_MAX_ATTEMPTS and _is_ssh_429(stderr_text):
                 logger.warning(
-                    "SSHセッション制限 (HTTP 429) を検知したため %.1f秒後に再試行します (%d/%d)。",
+                    "SSHセッション制限 (HTTP 429) を検知したため %.1f秒後に --force で再試行します (%d/%d)。",
                     _SSH_429_RETRY_DELAY_SEC,
                     attempt,
                     _SSH_MAX_ATTEMPTS,
@@ -634,18 +637,18 @@ class OpenSshTransport:
         Raises:
             VmProvisionError: プロセス終了またはタイムアウト時。
         """
-        opts = build_ssh_options(session_name, ssh_key_path)
-        cmd = [
-            self._ssh_bin,
-            "-N",
-            "-o",
-            "ExitOnForwardFailure=yes",
-            "-L",
-            f"127.0.0.1:{local_port}:127.0.0.1:{remote_port}",
-            *opts,
-            self._remote_host,
-        ]
         for attempt in range(1, _SSH_MAX_ATTEMPTS + 1):
+            opts = build_ssh_options(session_name, ssh_key_path, force=attempt > 1)
+            cmd = [
+                self._ssh_bin,
+                "-N",
+                "-o",
+                "ExitOnForwardFailure=yes",
+                "-L",
+                f"127.0.0.1:{local_port}:127.0.0.1:{remote_port}",
+                *opts,
+                self._remote_host,
+            ]
             try:
                 proc = subprocess.Popen(
                     cmd,
@@ -666,7 +669,7 @@ class OpenSshTransport:
                     stderr_text = proc.stderr.read() if proc.stderr is not None else ""
                     if attempt < _SSH_MAX_ATTEMPTS and _is_ssh_429(stderr_text):
                         logger.warning(
-                            "SSHトンネルが HTTP 429 で終了したため %.1f秒後に再試行します (%d/%d)。",
+                            "SSHトンネルが HTTP 429 で終了したため %.1f秒後に --force で再試行します (%d/%d)。",
                             _SSH_429_RETRY_DELAY_SEC,
                             attempt,
                             _SSH_MAX_ATTEMPTS,
@@ -713,18 +716,31 @@ class OpenSshTransport:
         """
         if not files:
             return
-        opts = build_ssh_options(session_name, ssh_key_path)
-        mkdir_cmd = [self._ssh_bin, *opts, self._remote_host, f"mkdir -p {remote_dir}"]
         try:
-            mkdir_proc = self._run_ssh_with_429_retry(mkdir_cmd, timeout_sec=timeout_sec)
+            mkdir_proc = self._run_ssh_with_429_retry(
+                lambda force: [
+                    self._ssh_bin,
+                    *build_ssh_options(session_name, ssh_key_path, force=force),
+                    self._remote_host,
+                    f"mkdir -p {remote_dir}",
+                ],
+                timeout_sec=timeout_sec,
+            )
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise SetupComfyError(f"VM配送先ディレクトリ作成に失敗しました: {exc}") from exc
         if mkdir_proc.returncode != 0:
             raise SetupComfyError(f"VM配送先ディレクトリ作成エラー: {self._decode_stderr(mkdir_proc.stderr).strip()}")
 
-        scp_cmd = [self._scp_bin, *opts, *[str(f) for f in files], f"{self._remote_host}:{remote_dir}/"]
         try:
-            scp_proc = self._run_ssh_with_429_retry(scp_cmd, timeout_sec=timeout_sec)
+            scp_proc = self._run_ssh_with_429_retry(
+                lambda force: [
+                    self._scp_bin,
+                    *build_ssh_options(session_name, ssh_key_path, force=force),
+                    *[str(f) for f in files],
+                    f"{self._remote_host}:{remote_dir}/",
+                ],
+                timeout_sec=timeout_sec,
+            )
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise SetupComfyError(f"SCP配送に失敗しました: {exc}") from exc
         if scp_proc.returncode != 0:
@@ -758,7 +774,6 @@ class OpenSshTransport:
             SetupDriveMissingError: Drive上の必須モデルが不在（終了コード 2）の場合。
             SetupComfyError: その他セットアップ失敗・タイムアウトの場合。
         """
-        opts = build_ssh_options(session_name, ssh_key_path)
         assets_payload = ("\n".join(required_drive_assets) + "\n").encode("utf-8")
         remote_cmd = (
             f"chmod +x {remote_dir}/setup.sh && "
@@ -769,10 +784,18 @@ class OpenSshTransport:
             f"--setup-dir {remote_dir} "
             f"--assets-file {remote_dir}/required_assets.txt"
         )
-        cmd = [self._ssh_bin, *opts, self._remote_host, remote_cmd]
         try:
             # Windows上の text=True は stdin 書き込み時に \n を \r\n へ自動変換するため bytes で送信する。
-            proc = self._run_ssh_with_429_retry(cmd, timeout_sec=timeout_sec, input_bytes=assets_payload)
+            proc = self._run_ssh_with_429_retry(
+                lambda force: [
+                    self._ssh_bin,
+                    *build_ssh_options(session_name, ssh_key_path, force=force),
+                    self._remote_host,
+                    remote_cmd,
+                ],
+                timeout_sec=timeout_sec,
+                input_bytes=assets_payload,
+            )
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise SetupComfyError(f"setup.sh リモート実行が失敗・タイムアウトしました: {exc}") from exc
 
