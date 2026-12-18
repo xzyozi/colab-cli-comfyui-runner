@@ -38,7 +38,7 @@
     "seed": null
   },
   "nodes_path": "nodes.txt",
-  "default_job_timeout_sec": 900,
+  "default_job_timeout_sec": 1800,
   "min_duration_sec": 4,
   "max_duration_sec": 15
 }
