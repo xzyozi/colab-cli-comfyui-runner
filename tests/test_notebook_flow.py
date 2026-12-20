@@ -511,7 +511,7 @@ def test_minimax_h3_ref2va_char_real_api_manifest_and_batch() -> None:
         uploaded_local_assets={},
     )
     assert injected["138"]["inputs"]["value"] == batch.jobs[0].prompt
-    assert injected["132"]["inputs"]["value"] == 5
+    assert injected["132"]["inputs"]["value"] == 10
     assert injected["129"]["inputs"]["noise_seed"] == 99
     assert injected["164"]["inputs"]["image"] == "drive_assets/charprofile.png"
     assert injected["174"]["inputs"]["filename_prefix"] == "minimax_h3_ref2va_char/h3_ref2va_char_001/ref2va_char_001"

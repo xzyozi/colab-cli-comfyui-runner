@@ -10,7 +10,7 @@
       "prompt": "subject_definitions:\n<Subject 1> is the woman shown across <Picture 1> (front face), <Picture 2> (three-quarter face), and <Picture 3> (side profile), with the exact body proportions, swimwear/outfit, and silhouette of <Picture 4>.\n\nsummary:\nMedium full shot of <Subject 1> standing naturally in warm indoor lighting. She moves gracefully, turning her head and posing smoothly with natural breathing, blinking, and fluid hair motion while preserving her multi-angle facial identity (<Picture 1>, <Picture 2>, <Picture 3>) and body silhouette (<Picture 4>).\n\nretention_analysis:\n<Subject 1>: preserved - identical facial identity, hairstyle, bangs, outfit, and body proportions from <Picture 1>, <Picture 2>, <Picture 3>, and <Picture 4>.\n\ndetailed_description:\nA photorealistic cinematic live-action video inside a softly lit indoor room. <Subject 1> stands smoothly facing forward, turns slightly toward a three-quarter angle showing her facial profile and hairstyle cleanly, and smiles gently toward the camera with natural hair and fabric movement. Audio: strictly no background music, only subtle room ambience, soft fabric rustling, and gentle natural breathing.",
       "width": 768,
       "height": 1344,
-      "duration_sec": 5,
+      "duration_sec": 10,
       "input_assets": {
         "charprofile_sheet": {
           "source": "drive",

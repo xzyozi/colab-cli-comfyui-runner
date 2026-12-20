@@ -42,7 +42,7 @@
   "default_params": {
     "width": 768,
     "height": 1344,
-    "duration_sec": 5,
+    "duration_sec": 10,
     "seed": null
   },
   "nodes_path": "nodes.txt",
