@@ -228,7 +228,30 @@ Warm mellow ambient strings paired with delicate soft electric piano chords at a
 
 ---
 
-## 7. 参考にした公式資料・解説記事
+## 7. I2V（`FL2VA`）動的スロット展開テンプレート（`{a|b|c}`）
+
+`scripts/run_i2v_dir.py` はプロンプト内の `{選択肢1|選択肢2|...}` を自動展開します（`|` を含まない `{...}` は保持）。
+
+- `--expand-mode random`（既定）: ジョブごとに各スロットから 1 つ抽選（`--expand-seed` で再現可）
+- `--expand-mode cartesian`: 全組み合わせを直積展開（上限 256 件）
+- `--expand-mode none`: 展開せずそのまま送信
+
+```text
+For the target video, at 0.00 seconds, <Picture 1> is fully referenced as the opening frame.
+
+integrated_multimodal_description:
+[Shot 1] (00:00.000-00:10.000) Photorealistic cinematic live-action video with {soft warm indoor lighting|gentle afternoon window light} and a {static tripod camera|very slow dolly in}. Starting seamlessly from <Picture 1>, the adult woman keeps her exact facial features, hairstyle, outfit, and background consistent. From 00:00.000 to 00:03.000, she {shifts her weight gently side to side|takes a relaxed step forward} with {calm eye contact|a subtle warm smile}. From 00:03.000 to 00:07.000, she performs a {slow rhythmic hip-sway dance|smooth graceful sway and light shoulder roll|gentle turn toward a three-quarter angle}, her hair and clothing moving naturally. From 00:07.000 to 00:10.000, she {settles back facing the camera|rests one hand lightly on her hip|holds a gentle confident smile} with natural blinking and steady breathing.
+
+overall_soundscape:
+Quiet indoor room ambience with subtle soft footsteps, natural clothing rustling, and gentle steady breathing.
+
+non_diegetic_music:
+N/A
+```
+
+---
+
+## 8. 参考にした公式資料・解説記事
 
 - MiniMax 公式リポジトリ（`skills/h3-prompt-writing/references/ref-en.txt`）:
   <https://github.com/MiniMax-AI/MiniMax-H3>

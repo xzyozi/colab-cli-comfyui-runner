@@ -194,3 +194,93 @@ def test_build_batch_dict_rejects_invalid_repeats_and_conflicting_prompt_flags(t
     with pytest.raises(JobValidationError):
         dir_batch.build_batch_dict_from_dir(img_dir, repeats=0)
     assert dir_batch.main(["--input-dir", str(img_dir), "--prompt", "x", "--prompts-dir", str(tmp_path)]) == 1
+
+
+def test_expand_prompt_slots_modes_and_nested() -> None:
+    import random
+
+    template = "A {calm|bright} shot with {static camera|{slow dolly in|gentle pan}} and {literal_brace}."
+
+    # none leaves text untouched
+    assert dir_batch.expand_prompt_slots(template, mode="none") == [template]
+
+    # random selects reproducibly with seed while keeping non-pipe braces intact
+    picked_1 = dir_batch.expand_prompt_slots(template, mode="random", rng=random.Random(42))
+    picked_2 = dir_batch.expand_prompt_slots(template, mode="random", rng=random.Random(42))
+    assert picked_1 == picked_2
+    assert len(picked_1) == 1
+    assert "{literal_brace}" in picked_1[0]
+    assert "|" not in picked_1[0]
+
+    # cartesian expands all nested combinations (2 x 3 = 6)
+    variants = dir_batch.expand_prompt_slots(template, mode="cartesian")
+    assert len(variants) == 6
+    assert len(set(variants)) == 6
+    assert all("{literal_brace}" in v and "|" not in v for v in variants)
+
+    # overflow guard
+    with pytest.raises(JobValidationError, match="上限"):
+        dir_batch.expand_prompt_slots("{a|b} {c|d} {e|f}", mode="cartesian", max_variants=4)
+
+
+def test_cli_cartesian_and_random_slot_expansion(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    img_dir = tmp_path / "images"
+    img_dir.mkdir()
+    (img_dir / "a.png").write_bytes(b"img")
+    prompt_file = tmp_path / "tpl.txt"
+    prompt_file.write_text("Camera: {static|slow push-in}. Mood: {calm|playful}.", encoding="utf-8")
+    out_batch = tmp_path / "expanded.json"
+
+    # cartesian: 1 image x (2 x 2 = 4 variants) = 4 jobs
+    assert (
+        dir_batch.main(
+            [
+                "--input-dir",
+                str(img_dir),
+                "--prompt-file",
+                str(prompt_file),
+                "--expand-mode",
+                "cartesian",
+                "--output-batch",
+                str(out_batch),
+                "--batch-id",
+                "slot_cartesian",
+                "--generate-only",
+            ]
+        )
+        == 0
+    )
+    info = json.loads(capsys.readouterr().out)
+    assert info["job_count"] == 4
+    saved = json.loads(out_batch.read_text(encoding="utf-8"))
+    prompts = [j["prompt"] for j in saved["jobs"]]
+    assert len(set(prompts)) == 4
+    assert len({j["job_id"] for j in saved["jobs"]}) == 4
+
+    # random with repeats=3 and fixed seed
+    assert (
+        dir_batch.main(
+            [
+                "--input-dir",
+                str(img_dir),
+                "--prompt-file",
+                str(prompt_file),
+                "--expand-mode",
+                "random",
+                "--expand-seed",
+                "7",
+                "--repeats",
+                "3",
+                "--output-batch",
+                str(out_batch),
+                "--batch-id",
+                "slot_random",
+                "--generate-only",
+            ]
+        )
+        == 0
+    )
+    _ = capsys.readouterr()
+    saved_rnd = json.loads(out_batch.read_text(encoding="utf-8"))
+    assert len(saved_rnd["jobs"]) == 3
+    assert all("|" not in j["prompt"] for j in saved_rnd["jobs"])

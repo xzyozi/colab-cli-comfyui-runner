@@ -11,6 +11,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import random
 import re
 import sys
 from typing import Any, Literal
@@ -28,7 +29,10 @@ from colab_cli_comfyui_runner.pipeline import run_batch_pipeline
 SUPPORTED_IMAGE_EXTENSIONS: tuple[str, ...] = (".png", ".jpg", ".jpeg", ".webp")
 SUPPORTED_PROMPT_EXTENSIONS: tuple[str, ...] = (".txt",)
 LoopOrder = Literal["image-first", "prompt-first"]
+ExpandMode = Literal["random", "cartesian", "none"]
 _STEM_SANITIZE_RE = re.compile(r"[^A-Za-z0-9_-]+")
+_SLOT_RE = re.compile(r"\{([^{}|]+(?:\|[^{}|]+)+)\}")
+_MAX_CARTESIAN_VARIANTS = 256
 
 DEFAULT_I2V_HIP_SWAY_PROMPT = (
     "For the target video, at 0.00 seconds, <Picture 1> is fully referenced as the opening frame.\n\n"
@@ -106,6 +110,65 @@ def discover_prompts(prompts_dir: Path) -> list[tuple[str, str]]:
     return prompts
 
 
+def expand_prompt_slots(
+    template: str,
+    *,
+    mode: ExpandMode = "random",
+    rng: random.Random | None = None,
+    max_variants: int = _MAX_CARTESIAN_VARIANTS,
+) -> list[str]:
+    """`{a|b|c}` 形式の動的スロットを展開する（`|` を含まない `{...}` はそのまま保持）。
+
+    Args:
+        template: スロットを含み得るプロンプト文字列。
+        mode: `random`（1件抽出）/ `cartesian`（全直積展開）/ `none`（展開なし）。
+        rng: `random` モード用の乱数生成器。
+        max_variants: `cartesian` 展開時の上限件数（暴発防止）。
+
+    Returns:
+        展開済みプロンプト文字列リスト。
+
+    Raises:
+        JobValidationError: `cartesian` 展開結果が `max_variants` を超える場合。
+    """
+    if mode == "none" or not _SLOT_RE.search(template):
+        return [template]
+
+    if mode == "random":
+        chooser = rng or random.Random()
+        current = template
+        while True:
+            match = _SLOT_RE.search(current)
+            if match is None:
+                return [current]
+            options = [opt.strip() for opt in match.group(1).split("|")]
+            chosen = chooser.choice(options)
+            current = f"{current[: match.start()]}{chosen}{current[match.end() :]}"
+
+    # cartesian mode (innermost-first so nested slots also expand cleanly)
+    variants = [template]
+    while True:
+        next_variants: list[str] = []
+        changed = False
+        for item in variants:
+            match = _SLOT_RE.search(item)
+            if match is None:
+                next_variants.append(item)
+                continue
+            changed = True
+            options = [opt.strip() for opt in match.group(1).split("|")]
+            for opt in options:
+                next_variants.append(f"{item[: match.start()]}{opt}{item[match.end() :]}")
+                if len(next_variants) > max_variants:
+                    raise JobValidationError(
+                        f"スロット直積展開の上限 ({max_variants} 件) を超えました。"
+                        "選択肢を減らすか --expand-mode random を使用してください。"
+                    )
+        variants = next_variants
+        if not changed:
+            return list(dict.fromkeys(variants))
+
+
 def sanitize_job_id(relative_key: str, *, prefix: str = "img") -> str:
     """任意ファイル名（日本語・空白等を含む）を `BatchSpec` 規約準拠の一意 `job_id` へ変換する。
 
@@ -133,6 +196,8 @@ def build_batch_dict_from_dir(
     prompts: Sequence[tuple[str, str]] | None = None,
     repeats: int = 1,
     loop_order: LoopOrder = "image-first",
+    expand_mode: ExpandMode = "random",
+    expand_seed: int | None = None,
     model_name: str = "minimax_h3",
     asset_key: str = "first_frame",
     batch_id: str | None = None,
@@ -151,6 +216,8 @@ def build_batch_dict_from_dir(
         prompts: `(label, prompt_text)` の配列。複数指定で多重ループ化する。
         repeats: 各 `(画像, プロンプト)` 組み合わせの繰り返し回数（1 以上）。
         loop_order: `image-first`（画像ごとに全プロンプト/回数）または `prompt-first`。
+        expand_mode: `{a|b}` スロット展開モード（`random` / `cartesian` / `none`）。
+        expand_seed: `random` モード時の再現用乱数シード。
         model_name: 実行対象モデルディレクトリ名。
         asset_key: `node_mappings` 上の入力画像キー（I2V は `first_frame`）。
         batch_id: バッチ ID（省略時は日時ベースで自動生成）。
@@ -170,13 +237,26 @@ def build_batch_dict_from_dir(
     if isinstance(repeats, bool) or repeats < 1:
         raise JobValidationError(f"repeats は 1 以上の整数で指定してください: {repeats!r}")
 
-    resolved_prompts: list[tuple[str, str]] = (
+    raw_prompts: list[tuple[str, str]] = (
         [(label, text.strip()) for label, text in prompts if text.strip()]
         if prompts is not None
         else [("default", prompt)]
     )
-    if not resolved_prompts:
+    if not raw_prompts:
         raise JobValidationError("有効なプロンプトが 1 件以上必要です。")
+
+    rng = random.Random(expand_seed)
+    resolved_prompts: list[tuple[str, str]] = []
+    if expand_mode == "cartesian":
+        for label, text in raw_prompts:
+            expanded = expand_prompt_slots(text, mode="cartesian")
+            if len(expanded) == 1:
+                resolved_prompts.append((label, expanded[0]))
+            else:
+                for idx, variant in enumerate(expanded, start=1):
+                    resolved_prompts.append((f"{label}_v{idx}", variant))
+    else:
+        resolved_prompts = raw_prompts
 
     resolved_dir = input_dir.resolve()
     images = discover_images(resolved_dir, recursive=recursive)
@@ -204,6 +284,9 @@ def build_batch_dict_from_dir(
 
     jobs: list[dict[str, Any]] = []
     for image_path, prompt_label, prompt_text, repeat_idx in combos:
+        final_prompt = (
+            expand_prompt_slots(prompt_text, mode="random", rng=rng)[0] if expand_mode == "random" else prompt_text
+        )
         rel_without_ext = image_path.relative_to(resolved_dir).with_suffix("").as_posix()
         key_parts = [rel_without_ext]
         if multi_prompt:
@@ -214,7 +297,7 @@ def build_batch_dict_from_dir(
         jobs.append(
             {
                 "job_id": job_id,
-                "prompt": prompt_text,
+                "prompt": final_prompt,
                 "width": width,
                 "height": height,
                 "duration_sec": duration_sec,
@@ -318,6 +401,18 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("image-first", "prompt-first"),
         default="image-first",
         help="多重ループの順序（既定: image-first）",
+    )
+    parser.add_argument(
+        "--expand-mode",
+        choices=("random", "cartesian", "none"),
+        default="random",
+        help="{a|b|c} 動的スロット展開モード（既定: random / 直積: cartesian / 無効: none）",
+    )
+    parser.add_argument(
+        "--expand-seed",
+        type=int,
+        default=None,
+        help="random スロット展開の再現用乱数シード",
     )
     parser.add_argument(
         "--duration-sec",
@@ -444,6 +539,8 @@ def main(argv: list[str] | None = None) -> int:
             prompts=prompts,
             repeats=args.repeats,
             loop_order=args.loop_order,
+            expand_mode=args.expand_mode,
+            expand_seed=args.expand_seed,
             model_name=args.model_name,
             asset_key=args.asset_key,
             batch_id=args.batch_id,
@@ -456,11 +553,12 @@ def main(argv: list[str] | None = None) -> int:
         )
         batch_path = write_batch_json(batch_dict, output_batch)
         logger.info(
-            "バッチJSONを生成しました (%d ジョブ = プロンプト %d 種 × repeats=%d, order=%s): %s",
+            "バッチJSONを生成しました (%d ジョブ = プロンプト %d 種 × repeats=%d, order=%s, expand=%s): %s",
             len(batch_dict["jobs"]),
             len(prompts),
             args.repeats,
             args.loop_order,
+            args.expand_mode,
             batch_path,
         )
 
