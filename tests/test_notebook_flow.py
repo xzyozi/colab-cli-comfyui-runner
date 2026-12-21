@@ -297,7 +297,11 @@ def test_setup_prefers_drive_workflow_over_raw_base(sandbox: ColabSandbox) -> No
     assert f"Loaded {WORKFLOW_REF2VA} from: drive:" in out
     assert "[WARN] Drive 側のワークフロー定義を優先使用しています" in out
     assert "[Workflow Config] model_manifest.json: drive:" in out
-    assert "[Workflow Config] workflow_api.json: 未配置" in out
+    assert (
+        "[Workflow Config] workflow_api.json: "
+        "https://raw.githubusercontent.com/xzyozi/colab-cli-comfyui-runner/develop/workflows/minimax_h3/workflow_api.json"
+        in out
+    )
 
 
 def test_setup_broken_drive_workflow_falls_back_to_github(sandbox: ColabSandbox) -> None:
@@ -517,3 +521,34 @@ def test_minimax_h3_ref2va_char_real_api_manifest_and_batch() -> None:
     assert injected["174"]["inputs"]["filename_prefix"] == "minimax_h3_ref2va_char/h3_ref2va_char_001/ref2va_char_001"
     assert "172" not in injected
     assert "173" not in injected
+
+
+def test_minimax_h3_i2v_real_api_manifest_and_batch() -> None:
+    """I2V 実機出力 workflow_api.json と model_manifest.json / batch JSON の整合と非破壊注入を検証する。"""
+    from colab_cli_comfyui_runner.models import BatchSpec, ModelManifest
+    from colab_cli_comfyui_runner.workflow import inject_workflow_params, resolve_job_parameters
+
+    model_dir = REPO_ROOT / "workflows" / "minimax_h3"
+    manifest = ModelManifest.from_dict(
+        json.loads((model_dir / "model_manifest.json").read_text("utf-8")),
+        expected_model_name="minimax_h3",
+    )
+    api_tpl = json.loads((model_dir / manifest.workflow_template_path).read_text("utf-8"))
+    batch = BatchSpec.from_dict(
+        json.loads((REPO_ROOT / "batches" / "minimax_h3_i2v_input.json").read_text("utf-8")),
+        duration_bounds=manifest.duration_bounds,
+    )
+    params = resolve_job_parameters(batch.jobs[0], manifest, seed_generator=lambda: 77)
+    injected = inject_workflow_params(
+        api_tpl,
+        manifest,
+        batch.jobs[0],
+        batch_id=batch.batch_id,
+        resolved_params=params,
+        uploaded_local_assets={},
+    )
+    assert injected["173"]["inputs"]["value"] == batch.jobs[0].prompt
+    assert injected["132"]["inputs"]["value"] == 10
+    assert injected["154"]["inputs"]["noise_seed"] == 77
+    assert injected["182"]["inputs"]["image"] == "drive_assets/example.png"
+    assert injected["119"]["inputs"]["filename_prefix"] == "minimax_h3/h3_i2v_input_001/dance_001"
