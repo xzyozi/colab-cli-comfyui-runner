@@ -108,6 +108,22 @@ def test_subprocess_colab_cli_runner_success_and_errors(monkeypatch: pytest.Monk
     with pytest.raises(VmProvisionError):
         runner.stop_session("ccr-1")
 
+    # returncode=0 でも ANSI カラー付き ValueError: mount failed 出力時は失敗検知して再試行すること
+    ansi_attempts = {"count": 0}
+
+    def _ansi_fail_then_ok(_cmd: list[str], **_kw: Any) -> _FakeDrivemountPopen:
+        ansi_attempts["count"] += 1
+        if ansi_attempts["count"] == 1:
+            return _FakeDrivemountPopen(
+                returncode=0,
+                output="\x1b[0;31mValueError\x1b[0m\x1b[0;34m: mount failed\x1b[0m\n",
+            )
+        return _FakeDrivemountPopen(returncode=0, output="Mounted at /content/drive\n")
+
+    monkeypatch.setattr("colab_cli_comfyui_runner.colab_cli.subprocess.Popen", _ansi_fail_then_ok)
+    runner.drivemount("ccr-1")
+    assert ansi_attempts["count"] == 2
+
     # returncode=0 でも mount failed 出力時は失敗扱いになること
     monkeypatch.setattr(
         "colab_cli_comfyui_runner.colab_cli.subprocess.Popen",

@@ -37,8 +37,24 @@ _SSH_MAX_ATTEMPTS = 5
 _SSH_429_RETRY_DELAYS_SEC: tuple[float, ...] = (5.0, 10.0, 15.0, 20.0)
 _DRIVEMOUNT_MAX_ATTEMPTS = 2
 _DRIVEMOUNT_RETRY_DELAY_SEC = 5.0
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 _DRIVE_AUTH_URL_RE = re.compile(r"(https://accounts\.google\.com/o/oauth2/v2/auth\S+)")
-_DRIVEMOUNT_FAILURE_MARKERS = ("ValueError: mount failed", "Drive credentials could not be propagated")
+_DRIVEMOUNT_FAILURE_MARKERS = (
+    "ValueError: mount failed",
+    "Drive credentials could not be propagated",
+)
+_DRIVEMOUNT_VALUE_ERROR_RE = re.compile(r"ValueError\s*:\s*mount failed")
+
+
+def _detect_drivemount_failure(output: str) -> str | None:
+    """ANSI 制御文字を除去した上で `colab drivemount` 出力から失敗マーカーを検出する。"""
+    plain = _ANSI_ESCAPE_RE.sub("", output)
+    for marker in _DRIVEMOUNT_FAILURE_MARKERS:
+        if marker in plain:
+            return marker
+    if _DRIVEMOUNT_VALUE_ERROR_RE.search(plain):
+        return "ValueError: mount failed"
+    return None
 
 
 def _find_chromium_executable() -> str | None:
@@ -507,7 +523,7 @@ class SubprocessColabCliRunner:
         """
         for attempt in range(1, _DRIVEMOUNT_MAX_ATTEMPTS + 1):
             returncode, output = self._run_drivemount_once(session_name, timeout_sec=timeout_sec)
-            failed_marker = next((m for m in _DRIVEMOUNT_FAILURE_MARKERS if m in output), None)
+            failed_marker = _detect_drivemount_failure(output)
             if returncode == 0 and failed_marker is None:
                 return
             if attempt < _DRIVEMOUNT_MAX_ATTEMPTS:
