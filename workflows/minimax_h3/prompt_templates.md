@@ -99,6 +99,32 @@ non_diegetic_music:
 
 ## 4. すぐ使える 10 秒プリセット（Mode 4: `1344x832` 準拠）
 
+### デフォルト（標準）：腰ふりダンス（1 ショット・BGM なし）
+
+`batches/minimax_h3_ref2va_char_input.json` および `tmp_script/import_character_lab.py` の既定プロンプトです。
+
+```text
+subject_definitions:
+<Subject 1> is the woman shown across <Picture 1> (front face close-up), <Picture 2> (front full body), <Picture 3> (side full body), and <Picture 4> (back full body). Her outfit follows <Picture 2>, <Picture 3>, and <Picture 4> consistently throughout the video.
+
+summary:
+A 10-second medium full shot photorealistic live-action video of <Subject 1> performing a smooth, rhythmic hip-sway dance in a softly lit modern indoor room while preserving her facial identity, hairstyle, outfit, and body proportions from the reference images.
+
+retention_analysis:
+<Subject 1> ([Shot 1]): fully_preserved - exact facial features, hairstyle, bangs, skin tone, outfit from <Picture 2>, <Picture 3>, and <Picture 4>, and body proportions remain consistent throughout the continuous dance motion.
+background: replaced - warm, softly lit minimalist indoor studio room with a neutral backdrop and subtle floor shadow, discarding any reference sheet borders, divider lines, or conflicting panel backgrounds.
+
+detailed_description:
+Photorealistic cinematic live-action footage captured in soft warm indoor key lighting with gentle rim light tracing her hair and silhouette, natural skin texture, and realistic fabric physics.
+[Shot 1] (00:00.000-00:10.000) Medium full shot at waist-to-chest height capturing her from head to lower legs with generous headroom. Static tripod camera holding a steady frame throughout the clip. From 00:00.000 to 00:03.000, <Subject 1> starts standing relaxed facing the camera, shifts her weight gently onto one leg, and eases into a slow, steady hip sway from side to side while rolling her shoulders smoothly and keeping calm, confident eye contact. From 00:03.000 to 00:07.000, she flows into a continuous fluid figure-eight hip-sway dance, alternating her knees and hips in a natural rhythmic groove as her arms drift gracefully near her waist and torso, with her hair and clothing moving smoothly with the momentum; she briefly angles her torso to a slight three-quarter turn and glances toward the lens with a relaxed subtle smile. From 00:07.000 to 00:10.000, she gently sweeps back toward the front, softens her hip sway into a slower natural rhythm, rests one hand lightly against her hip while blinking naturally, and settles calmly facing the camera with steady breathing.
+
+overall_soundscape:
+Quiet indoor room ambience with subtle soft footsteps shifting on a smooth floor, natural rhythmic clothing rustling during her hip-sway dance, and gentle steady breathing.
+
+non_diegetic_music:
+N/A
+```
+
 ### プリセット A：スタジオ・ターン＆ポーズ（1 ショット・BGM なし）
 
 ```text
