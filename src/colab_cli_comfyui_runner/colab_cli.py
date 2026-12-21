@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+import io
 import json
 import logging
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import socket
 import subprocess
 import sys
+import tarfile
 import threading
 import time
 from typing import Any, Protocol
@@ -31,7 +34,7 @@ _NUMBER_RE = re.compile(r"([0-9]+(?:\.[0-9]+)?)")
 _NO_SESSION_MARKERS = ("no active", "no running", "no sessions", "none", "0 sessions")
 _SSH_429_MARKERS = ("Already-active SSH session", "HTTP 429", "SSH session limit reached")
 _SSH_MAX_ATTEMPTS = 5
-_SSH_429_RETRY_DELAY_SEC = 3.0
+_SSH_429_RETRY_DELAYS_SEC: tuple[float, ...] = (5.0, 10.0, 15.0, 20.0)
 _DRIVEMOUNT_MAX_ATTEMPTS = 2
 _DRIVEMOUNT_RETRY_DELAY_SEC = 5.0
 _DRIVE_AUTH_URL_RE = re.compile(r"(https://accounts\.google\.com/o/oauth2/v2/auth\S+)")
@@ -94,6 +97,31 @@ def open_url_in_foreground(url: str) -> bool:
     except Exception:
         logger.warning("ブラウザの自動起動に失敗しました。", exc_info=True)
         return False
+
+
+def _ssh_429_retry_delay(attempt: int) -> float:
+    idx = min(max(attempt - 1, 0), len(_SSH_429_RETRY_DELAYS_SEC) - 1)
+    return _SSH_429_RETRY_DELAYS_SEC[idx]
+
+
+def _build_setup_tar_bytes(files: Sequence[Path], required_drive_assets: Sequence[str]) -> bytes:
+    """配送ファイル群と `required_assets.txt` を LF 改行の in-memory tar バイト列へまとめる。"""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tf:
+        for file_path in files:
+            data = file_path.read_bytes()
+            if file_path.suffix.lower() in {".sh", ".txt"}:
+                data = data.replace(b"\r\n", b"\n")
+            info = tarfile.TarInfo(name=file_path.name)
+            info.size = len(data)
+            info.mode = 0o755 if file_path.suffix == ".sh" else 0o644
+            tf.addfile(info, io.BytesIO(data))
+        assets_bytes = ("\n".join(required_drive_assets) + "\n").encode("utf-8")
+        assets_info = tarfile.TarInfo(name="required_assets.txt")
+        assets_info.size = len(assets_bytes)
+        assets_info.mode = 0o644
+        tf.addfile(assets_info, io.BytesIO(assets_bytes))
+    return buf.getvalue()
 
 
 def _is_ssh_429(stderr_text: str) -> bool:
@@ -602,13 +630,14 @@ class OpenSshTransport:
                 return proc
             stderr_text = cls._decode_stderr(proc.stderr)
             if attempt < _SSH_MAX_ATTEMPTS and _is_ssh_429(stderr_text):
+                delay_sec = _ssh_429_retry_delay(attempt)
                 logger.warning(
                     "SSHセッション制限 (HTTP 429) を検知したため %.1f秒後に --force で再試行します (%d/%d)。",
-                    _SSH_429_RETRY_DELAY_SEC,
+                    delay_sec,
                     attempt,
                     _SSH_MAX_ATTEMPTS,
                 )
-                time.sleep(_SSH_429_RETRY_DELAY_SEC)
+                time.sleep(delay_sec)
                 continue
             return proc
         raise AssertionError("unreachable")  # pragma: no cover
@@ -668,14 +697,15 @@ class OpenSshTransport:
                 if proc.poll() is not None:
                     stderr_text = proc.stderr.read() if proc.stderr is not None else ""
                     if attempt < _SSH_MAX_ATTEMPTS and _is_ssh_429(stderr_text):
+                        delay_sec = _ssh_429_retry_delay(attempt)
                         logger.warning(
                             "SSHトンネルが HTTP 429 で終了したため %.1f秒後に --force で再試行します (%d/%d)。",
-                            _SSH_429_RETRY_DELAY_SEC,
+                            delay_sec,
                             attempt,
                             _SSH_MAX_ATTEMPTS,
                         )
                         handle.close()
-                        time.sleep(_SSH_429_RETRY_DELAY_SEC)
+                        time.sleep(delay_sec)
                         retry_429 = True
                         break
                     raise VmProvisionError(
@@ -798,6 +828,71 @@ class OpenSshTransport:
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise SetupComfyError(f"setup.sh リモート実行が失敗・タイムアウトしました: {exc}") from exc
+
+        stderr_text = self._decode_stderr(proc.stderr).strip()
+        if proc.returncode == 2:
+            raise SetupDriveMissingError(f"Drive必須モデル資産が不足しています: {stderr_text}")
+        if proc.returncode != 0:
+            raise SetupComfyError(f"setup.sh が失敗しました (code={proc.returncode}): {stderr_text}")
+
+    def deliver_and_run_setup(
+        self,
+        session_name: str,
+        ssh_key_path: Path,
+        *,
+        files: Sequence[Path],
+        model_name: str,
+        drive_root: str,
+        required_drive_assets: Sequence[str],
+        remote_dir: str = "/tmp/ccr_setup",
+        timeout_sec: int = 600,
+    ) -> None:
+        """ファイル配送 (`tar`) と `setup.sh` 実行を単一の SSH セッションへ統合して行う。
+
+        Colab SSH ゲートウェイは同時 1 セッション制限 (HTTP 429) があり、
+        `mkdir` / `scp` / `setup.sh` を別接続で連続実行すると切断回収待ちで失敗しやすいため統合する。
+
+        Args:
+            session_name: Colab セッション名。
+            ssh_key_path: `ed25519` 秘密鍵パス。
+            files: 配送するローカルファイル一覧（`setup.sh` を含む）。
+            model_name: モデル名。
+            drive_root: Driveルートフォルダ名。
+            required_drive_assets: 必須モデル相対パス一覧。
+            remote_dir: VM側一時配置ディレクトリ。
+            timeout_sec: 実行タイムアウト（秒）。
+
+        Raises:
+            SetupDriveMissingError: Drive上の必須モデルが不在（終了コード 2）の場合。
+            SetupComfyError: その他セットアップ失敗・タイムアウトの場合。
+        """
+        tar_payload = _build_setup_tar_bytes(files, required_drive_assets)
+        q_dir = shlex.quote(remote_dir)
+        q_model = shlex.quote(model_name)
+        q_drive = shlex.quote(drive_root)
+        remote_cmd = (
+            f"mkdir -p {q_dir} && "
+            f"tar -xf - -C {q_dir} && "
+            f"chmod +x {q_dir}/setup.sh && "
+            f"bash {q_dir}/setup.sh "
+            f"--model-name {q_model} "
+            f"--drive-root {q_drive} "
+            f"--setup-dir {q_dir} "
+            f"--assets-file {q_dir}/required_assets.txt"
+        )
+        try:
+            proc = self._run_ssh_with_429_retry(
+                lambda force: [
+                    self._ssh_bin,
+                    *build_ssh_options(session_name, ssh_key_path, force=force),
+                    self._remote_host,
+                    remote_cmd,
+                ],
+                timeout_sec=timeout_sec,
+                input_bytes=tar_payload,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise SetupComfyError(f"setup.sh 一括配送・実行が失敗・タイムアウトしました: {exc}") from exc
 
         stderr_text = self._decode_stderr(proc.stderr).strip()
         if proc.returncode == 2:

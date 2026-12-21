@@ -336,3 +336,76 @@ def test_open_ssh_transport_retries_on_429(tmp_path: Path, monkeypatch: pytest.M
     assert popens == []
     assert not any("--force" in arg for arg in recorded_cmds[0])
     assert any("ProxyCommand=colab ssh --proxy-mode --force -s ccr-1" in arg for arg in recorded_cmds[1])
+
+
+def test_open_ssh_transport_deliver_and_run_setup_single_ssh(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """deliver_and_run_setup が単一 SSH 接続 + tar 展開で完結し、429 時は段階待機リトライすること。"""
+    import tarfile
+
+    key = tmp_path / "id_ed25519"
+    key.write_text("KEY", encoding="utf-8")
+    setup_sh = tmp_path / "setup.sh"
+    setup_sh.write_text("#!/bin/bash\necho ok\n", encoding="utf-8")
+    nodes_txt = tmp_path / "nodes.txt"
+    nodes_txt.write_text("https://example.com/node.git\n", encoding="utf-8")
+    transport = OpenSshTransport()
+
+    calls: list[tuple[list[str], bytes]] = []
+    sleeps: list[float] = []
+    results = [
+        subprocess.CompletedProcess(
+            args=["ssh"],
+            returncode=255,
+            stdout=b"",
+            stderr=b"[colab] Already-active SSH session (HTTP 429)",
+        ),
+        subprocess.CompletedProcess(args=["ssh"], returncode=0, stdout=b"ok", stderr=b""),
+    ]
+
+    def _fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[Any]:
+        calls.append((cmd, kwargs["input"]))
+        return results.pop(0)
+
+    monkeypatch.setattr("colab_cli_comfyui_runner.colab_cli.subprocess.run", _fake_run)
+    monkeypatch.setattr("colab_cli_comfyui_runner.colab_cli.time.sleep", lambda s: sleeps.append(s))
+
+    transport.deliver_and_run_setup(
+        "ccr-1",
+        key,
+        files=[setup_sh, nodes_txt],
+        model_name="minimax_h3",
+        drive_root="ComfyUI",
+        required_drive_assets=["models/diffusion_models/a.safetensors"],
+    )
+
+    assert len(calls) == 2
+    assert sleeps == [5.0]
+    assert Path(calls[0][0][0]).stem == "ssh"
+    assert not any("--force" in arg for arg in calls[0][0])
+    assert any("ProxyCommand=colab ssh --proxy-mode --force -s ccr-1" in arg for arg in calls[1][0])
+    assert "tar -xf - -C /tmp/ccr_setup" in calls[0][0][-1]
+
+    with tarfile.open(fileobj=io.BytesIO(calls[0][1]), mode="r:") as tf:
+        members: dict[str, bytes] = {}
+        for m in tf.getmembers():
+            extracted = tf.extractfile(m)
+            if extracted is not None:
+                members[m.name] = extracted.read()
+    assert members["setup.sh"] == b"#!/bin/bash\necho ok\n"
+    assert members["nodes.txt"] == b"https://example.com/node.git\n"
+    assert members["required_assets.txt"] == b"models/diffusion_models/a.safetensors\n"
+
+    # exit code 2 -> SetupDriveMissingError
+    monkeypatch.setattr(
+        "colab_cli_comfyui_runner.colab_cli.subprocess.run",
+        lambda cmd, **_kw: subprocess.CompletedProcess(args=cmd, returncode=2, stdout=b"", stderr=b"missing"),
+    )
+    with pytest.raises(SetupDriveMissingError):
+        transport.deliver_and_run_setup(
+            "ccr-1",
+            key,
+            files=[setup_sh],
+            model_name="minimax_h3",
+            drive_root="ComfyUI",
+            required_drive_assets=["models/a.safetensors"],
+        )

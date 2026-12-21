@@ -200,6 +200,7 @@ def provision_vm_and_tunnel(
     last_exc: VmProvisionError | None = None
     for gpu, high_mem in vm_profiles:
         try:
+            logger.info("Colab VM 割当を試行中: session=%s, gpu=%s, high_mem=%s", session_name, gpu, high_mem)
             colab.new_session(session_name, gpu=gpu, high_mem=high_mem)
             logger.info("Colab VM 起動完了: session=%s, gpu=%s, high_mem=%s", session_name, gpu, high_mem)
             last_exc = None
@@ -257,14 +258,25 @@ def deliver_and_restore_env(
         確立された `TunnelHandle`（`local_port` 省略時は `None`）。
     """
     files_to_send = [payload.setup_script_path, *payload.dependency_files]
-    ssh.deliver_files(payload.session_name, payload.ssh_key_path, files_to_send)
-    ssh.run_remote_setup(
-        payload.session_name,
-        payload.ssh_key_path,
-        model_name=payload.model_name,
-        drive_root=payload.drive_root,
-        required_drive_assets=payload.required_drive_assets,
-    )
+    combined_setup = getattr(ssh, "deliver_and_run_setup", None)
+    if callable(combined_setup):
+        combined_setup(
+            payload.session_name,
+            payload.ssh_key_path,
+            files=files_to_send,
+            model_name=payload.model_name,
+            drive_root=payload.drive_root,
+            required_drive_assets=payload.required_drive_assets,
+        )
+    else:
+        ssh.deliver_files(payload.session_name, payload.ssh_key_path, files_to_send)
+        ssh.run_remote_setup(
+            payload.session_name,
+            payload.ssh_key_path,
+            model_name=payload.model_name,
+            drive_root=payload.drive_root,
+            required_drive_assets=payload.required_drive_assets,
+        )
     tunnel: TunnelHandle | None = None
     if local_port is not None:
         tunnel = ssh.start_tunnel(
