@@ -141,3 +141,56 @@ def test_main_invokes_pipeline_with_vm_profiles(
 def test_main_requires_input_dir(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("CCR_INPUT_DIR", raising=False)
     assert dir_batch.main([]) == 1
+
+
+def test_nested_loop_prompts_dir_and_repeats(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    img_dir = tmp_path / "images"
+    img_dir.mkdir()
+    (img_dir / "a.png").write_bytes(b"img1")
+    (img_dir / "b.png").write_bytes(b"img2")
+
+    prompts_dir = tmp_path / "prompts"
+    prompts_dir.mkdir()
+    (prompts_dir / "p1.txt").write_text("prompt one", encoding="utf-8")
+    (prompts_dir / "p2.txt").write_text("prompt two", encoding="utf-8")
+    (prompts_dir / "empty.txt").write_text("   ", encoding="utf-8")
+
+    out_batch = tmp_path / "nested.json"
+    exit_code = dir_batch.main(
+        [
+            "--input-dir",
+            str(img_dir),
+            "--prompts-dir",
+            str(prompts_dir),
+            "--repeats",
+            "2",
+            "--loop-order",
+            "prompt-first",
+            "--output-batch",
+            str(out_batch),
+            "--batch-id",
+            "nested_loop_test",
+            "--generate-only",
+        ]
+    )
+    assert exit_code == 0
+    stdout_data = json.loads(capsys.readouterr().out)
+    assert stdout_data["job_count"] == 8  # 2 images x 2 prompts x 2 repeats
+
+    saved = json.loads(out_batch.read_text(encoding="utf-8"))
+    job_ids = [j["job_id"] for j in saved["jobs"]]
+    assert len(set(job_ids)) == 8
+    # prompt-first order: first 4 jobs use prompt one (a x2, b x2), next 4 use prompt two
+    assert [j["prompt"] for j in saved["jobs"][:4]] == ["prompt one"] * 4
+    assert [j["prompt"] for j in saved["jobs"][4:]] == ["prompt two"] * 4
+    assert saved["jobs"][0]["input_assets"]["first_frame"]["path"].endswith("a.png")
+    assert saved["jobs"][2]["input_assets"]["first_frame"]["path"].endswith("b.png")
+
+
+def test_build_batch_dict_rejects_invalid_repeats_and_conflicting_prompt_flags(tmp_path: Path) -> None:
+    img_dir = tmp_path / "images"
+    img_dir.mkdir()
+    (img_dir / "a.png").write_bytes(b"img")
+    with pytest.raises(JobValidationError):
+        dir_batch.build_batch_dict_from_dir(img_dir, repeats=0)
+    assert dir_batch.main(["--input-dir", str(img_dir), "--prompt", "x", "--prompts-dir", str(tmp_path)]) == 1

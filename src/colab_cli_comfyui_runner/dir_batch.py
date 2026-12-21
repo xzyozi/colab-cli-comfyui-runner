@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Sequence
 from dataclasses import asdict
 from datetime import datetime
 import hashlib
@@ -12,7 +13,7 @@ import os
 from pathlib import Path
 import re
 import sys
-from typing import Any
+from typing import Any, Literal
 
 from colab_cli_comfyui_runner.errors import CcrBaseError, JobValidationError
 from colab_cli_comfyui_runner.models import (
@@ -25,6 +26,8 @@ from colab_cli_comfyui_runner.models import (
 from colab_cli_comfyui_runner.pipeline import run_batch_pipeline
 
 SUPPORTED_IMAGE_EXTENSIONS: tuple[str, ...] = (".png", ".jpg", ".jpeg", ".webp")
+SUPPORTED_PROMPT_EXTENSIONS: tuple[str, ...] = (".txt",)
+LoopOrder = Literal["image-first", "prompt-first"]
 _STEM_SANITIZE_RE = re.compile(r"[^A-Za-z0-9_-]+")
 
 DEFAULT_I2V_HIP_SWAY_PROMPT = (
@@ -77,6 +80,32 @@ def discover_images(input_dir: Path, *, recursive: bool = False) -> list[Path]:
     return sorted(images, key=lambda p: p.as_posix().lower())
 
 
+def discover_prompts(prompts_dir: Path) -> list[tuple[str, str]]:
+    """指定ディレクトリ内の `.txt` プロンプトファイルをソートして `(label, text)` 配列で返す。
+
+    Args:
+        prompts_dir: プロンプトテキスト格納ディレクトリ。
+
+    Returns:
+        `(拡張子なしファイル名, 本文)` のソート済み配列。
+
+    Raises:
+        JobValidationError: ディレクトリ不在または有効な `.txt` が 0 件の場合。
+    """
+    if not prompts_dir.exists() or not prompts_dir.is_dir():
+        raise JobValidationError(f"プロンプトディレクトリが存在しません: {prompts_dir}")
+    prompts: list[tuple[str, str]] = []
+    for path in sorted(prompts_dir.iterdir(), key=lambda p: p.as_posix().lower()):
+        if not path.is_file() or path.suffix.lower() not in SUPPORTED_PROMPT_EXTENSIONS:
+            continue
+        text = path.read_text(encoding="utf-8").strip()
+        if text:
+            prompts.append((path.stem, text))
+    if not prompts:
+        raise JobValidationError(f"有効なプロンプトファイル (*.txt) が見つかりません: {prompts_dir}")
+    return prompts
+
+
 def sanitize_job_id(relative_key: str, *, prefix: str = "img") -> str:
     """任意ファイル名（日本語・空白等を含む）を `BatchSpec` 規約準拠の一意 `job_id` へ変換する。
 
@@ -101,6 +130,9 @@ def build_batch_dict_from_dir(
     input_dir: Path,
     *,
     prompt: str = DEFAULT_I2V_HIP_SWAY_PROMPT,
+    prompts: Sequence[tuple[str, str]] | None = None,
+    repeats: int = 1,
+    loop_order: LoopOrder = "image-first",
     model_name: str = "minimax_h3",
     asset_key: str = "first_frame",
     batch_id: str | None = None,
@@ -111,11 +143,14 @@ def build_batch_dict_from_dir(
     min_required_cu: float = 5.0,
     recursive: bool = False,
 ) -> dict[str, Any]:
-    """ディレクトリ内の画像を自動取得し、検証済み `BatchSpec` 辞書を生成する。
+    """ディレクトリ内の画像を自動取得し、画像 × プロンプト × 回数の多重ループで `BatchSpec` 辞書を生成する。
 
     Args:
         input_dir: 走査対象のローカル画像ディレクトリ。
-        prompt: 全ジョブへ適用するプロンプト文字列。
+        prompt: `prompts` 未指定時に全ジョブへ適用する単一プロンプト文字列。
+        prompts: `(label, prompt_text)` の配列。複数指定で多重ループ化する。
+        repeats: 各 `(画像, プロンプト)` 組み合わせの繰り返し回数（1 以上）。
+        loop_order: `image-first`（画像ごとに全プロンプト/回数）または `prompt-first`。
         model_name: 実行対象モデルディレクトリ名。
         asset_key: `node_mappings` 上の入力画像キー（I2V は `first_frame`）。
         batch_id: バッチ ID（省略時は日時ベースで自動生成）。
@@ -130,8 +165,19 @@ def build_batch_dict_from_dir(
         `BatchSpec.from_dict` で検証済みの辞書。
 
     Raises:
-        JobValidationError: 画像が 0 件、またはバッチ定義が制約違反の場合。
+        JobValidationError: 画像が 0 件、`repeats < 1`、`prompts` が空、またはバッチ定義が制約違反の場合。
     """
+    if isinstance(repeats, bool) or repeats < 1:
+        raise JobValidationError(f"repeats は 1 以上の整数で指定してください: {repeats!r}")
+
+    resolved_prompts: list[tuple[str, str]] = (
+        [(label, text.strip()) for label, text in prompts if text.strip()]
+        if prompts is not None
+        else [("default", prompt)]
+    )
+    if not resolved_prompts:
+        raise JobValidationError("有効なプロンプトが 1 件以上必要です。")
+
     resolved_dir = input_dir.resolve()
     images = discover_images(resolved_dir, recursive=recursive)
     if not images:
@@ -140,14 +186,35 @@ def build_batch_dict_from_dir(
         )
 
     effective_batch_id = batch_id or f"auto_i2v_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+    id_prefix = "i2v" if asset_key == "first_frame" else "job"
+    multi_prompt = len(resolved_prompts) > 1
+    multi_repeat = repeats > 1
+
+    combos: list[tuple[Path, str, str, int]] = []
+    if loop_order == "prompt-first":
+        for prompt_label, prompt_text in resolved_prompts:
+            for image_path in images:
+                for repeat_idx in range(1, repeats + 1):
+                    combos.append((image_path, prompt_label, prompt_text, repeat_idx))
+    else:
+        for image_path in images:
+            for prompt_label, prompt_text in resolved_prompts:
+                for repeat_idx in range(1, repeats + 1):
+                    combos.append((image_path, prompt_label, prompt_text, repeat_idx))
+
     jobs: list[dict[str, Any]] = []
-    for image_path in images:
+    for image_path, prompt_label, prompt_text, repeat_idx in combos:
         rel_without_ext = image_path.relative_to(resolved_dir).with_suffix("").as_posix()
-        job_id = sanitize_job_id(rel_without_ext, prefix="i2v" if asset_key == "first_frame" else "job")
+        key_parts = [rel_without_ext]
+        if multi_prompt:
+            key_parts.append(prompt_label)
+        if multi_repeat:
+            key_parts.append(f"r{repeat_idx}")
+        job_id = sanitize_job_id("__".join(key_parts), prefix=id_prefix)
         jobs.append(
             {
                 "job_id": job_id,
-                "prompt": prompt,
+                "prompt": prompt_text,
                 "width": width,
                 "height": height,
                 "duration_sec": duration_sec,
@@ -228,9 +295,29 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--prompt-file",
+        dest="prompt_files",
+        action="append",
         type=Path,
         default=None,
-        help="プロンプト本文を読み込むUTF-8テキストファイル",
+        help="プロンプト本文を読み込むUTF-8テキストファイル（複数指定可）",
+    )
+    parser.add_argument(
+        "--prompts-dir",
+        type=Path,
+        default=None,
+        help="複数の *.txt プロンプトを読み込むディレクトリ（画像 × プロンプトの多重ループ）",
+    )
+    parser.add_argument(
+        "--repeats",
+        type=int,
+        default=1,
+        help="各 (画像, プロンプト) 組み合わせの繰り返し回数（既定: 1、毎回別 seed）",
+    )
+    parser.add_argument(
+        "--loop-order",
+        choices=("image-first", "prompt-first"),
+        default="image-first",
+        help="多重ループの順序（既定: image-first）",
     )
     parser.add_argument(
         "--duration-sec",
@@ -313,22 +400,32 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _resolve_prompt(prompt: str | None, prompt_file: Path | None) -> str:
-    if prompt is not None and prompt_file is not None:
-        raise JobValidationError("--prompt と --prompt-file は同時に指定できません。")
-    if prompt_file is not None:
-        if not prompt_file.is_file():
-            raise JobValidationError(f"プロンプトファイルが存在しません: {prompt_file}")
-        content = prompt_file.read_text(encoding="utf-8").strip()
-        if not content:
-            raise JobValidationError(f"プロンプトファイルが空です: {prompt_file}")
-        return content
+def _resolve_prompts(
+    prompt: str | None,
+    prompt_files: Sequence[Path] | None,
+    prompts_dir: Path | None,
+) -> list[tuple[str, str]]:
+    sources = sum([prompt is not None, bool(prompt_files), prompts_dir is not None])
+    if sources > 1:
+        raise JobValidationError("--prompt / --prompt-file / --prompts-dir は同時に指定できません。")
+    if prompts_dir is not None:
+        return discover_prompts(prompts_dir)
+    if prompt_files:
+        resolved: list[tuple[str, str]] = []
+        for prompt_file in prompt_files:
+            if not prompt_file.is_file():
+                raise JobValidationError(f"プロンプトファイルが存在しません: {prompt_file}")
+            content = prompt_file.read_text(encoding="utf-8").strip()
+            if not content:
+                raise JobValidationError(f"プロンプトファイルが空です: {prompt_file}")
+            resolved.append((prompt_file.stem, content))
+        return resolved
     if prompt is not None:
         stripped = prompt.strip()
         if not stripped:
             raise JobValidationError("--prompt に空文字は指定できません。")
-        return stripped
-    return DEFAULT_I2V_HIP_SWAY_PROMPT
+        return [("custom", stripped)]
+    return [("default", DEFAULT_I2V_HIP_SWAY_PROMPT)]
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -341,10 +438,12 @@ def main(argv: list[str] | None = None) -> int:
             raise JobValidationError("--input-dir または環境変数 CCR_INPUT_DIR を指定してください。")
         base_dir = args.base_dir.resolve()
         output_batch = args.output_batch or (base_dir / "tmp_script" / "auto_i2v_batch.json")
-        prompt = _resolve_prompt(args.prompt, args.prompt_file)
+        prompts = _resolve_prompts(args.prompt, args.prompt_files, args.prompts_dir)
         batch_dict = build_batch_dict_from_dir(
             args.input_dir,
-            prompt=prompt,
+            prompts=prompts,
+            repeats=args.repeats,
+            loop_order=args.loop_order,
             model_name=args.model_name,
             asset_key=args.asset_key,
             batch_id=args.batch_id,
@@ -356,7 +455,14 @@ def main(argv: list[str] | None = None) -> int:
             recursive=args.recursive,
         )
         batch_path = write_batch_json(batch_dict, output_batch)
-        logger.info("バッチJSONを生成しました (%d 件): %s", len(batch_dict["jobs"]), batch_path)
+        logger.info(
+            "バッチJSONを生成しました (%d ジョブ = プロンプト %d 種 × repeats=%d, order=%s): %s",
+            len(batch_dict["jobs"]),
+            len(prompts),
+            args.repeats,
+            args.loop_order,
+            batch_path,
+        )
 
         if args.generate_only:
             payload = {
