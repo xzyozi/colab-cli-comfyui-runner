@@ -707,6 +707,7 @@ def run_batch_pipeline(
                 record.error_code = exc.error_code
                 last_error_code = exc.error_code
                 atomic_write_json(log_path, exec_log.to_dict())
+                logger.error("ジョブ実行エラー [%s] (job_id=%s): %s", exc.error_code, job.job_id, exc)
                 consecutive_failures += 1
                 if not isinstance(exc, JobExecutionError) or consecutive_failures >= _CONSECUTIVE_FAILURE_LIMIT:
                     had_error = True
