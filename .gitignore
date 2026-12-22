@@ -1,0 +1,6 @@
+# Data & local files
+data/prompts.json
+data/videos/*
+!data/videos/.gitkeep
+data/prompts/*
+!data/prompts/.gitkeep
