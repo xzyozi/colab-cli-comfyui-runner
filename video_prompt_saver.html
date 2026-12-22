@@ -1832,14 +1832,19 @@
                         const data = await res.json();
                         if (data.default_runner_dir) {
                             defaultRunner = data.default_runner_dir;
-                            setCfg(prev => {
-                                const cur = (prev.runnerRepoPath || '').trim();
-                                if (!cur || cur.includes('C:\\path\\to\\') || cur.includes('<')) {
-                                    return { ...prev, runnerRepoPath: defaultRunner };
-                                }
-                                return prev;
-                            });
                         }
+                        setCfg(prev => {
+                            const next = { ...prev };
+                            const curRunner = (prev.runnerRepoPath || '').trim();
+                            if (defaultRunner && (!curRunner || curRunner.includes('C:\\path\\to\\') || curRunner.includes('<'))) {
+                                next.runnerRepoPath = defaultRunner;
+                            }
+                            const curPrompts = (prev.promptsDirPath || '').trim();
+                            if (data.default_prompts_dir && (!curPrompts || curPrompts.includes('C:\\path\\to\\') || curPrompts.includes('<'))) {
+                                next.promptsDirPath = data.default_prompts_dir;
+                            }
+                            return next;
+                        });
                     }
                     if (!quiet && ok) onNotify('ローカル起動サーバーに接続しました');
                     return { ok, defaultRunner };

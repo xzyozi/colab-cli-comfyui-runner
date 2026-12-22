@@ -84,6 +84,16 @@ class VideoPromptSaverServerTest(unittest.TestCase):
             cfg.write_text(json.dumps({"runner_dir": "C:\\dummy\\runner"}), encoding="utf-8")
             self.assertEqual(server.load_default_runner_dir(config_path=cfg), "C:\\dummy\\runner")
 
+    def test_load_default_runner_dir_dynamic_relative_discovery(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_base = root / "code tmp" / "video_prompt_saver"
+            fake_base.mkdir(parents=True)
+            fake_runner = self._make_fake_runner(root / "python" / "colab-cli-comfyui-runner")
+            missing_cfg = root / "no_local_config.json"
+            found = server.load_default_runner_dir(config_path=missing_cfg, base_dir=fake_base)
+            self.assertEqual(found, str(fake_runner.resolve()))
+
 
 if __name__ == "__main__":
     unittest.main()

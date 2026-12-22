@@ -1,3 +1,7 @@
+# Python cache
+__pycache__/
+*.pyc
+
 # Data & local files
 local_config.json
 data/prompts.json

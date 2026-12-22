@@ -43,8 +43,12 @@ def _configure_logging() -> None:
     )
 
 
-def load_default_runner_dir(*, config_path: Path = LOCAL_CONFIG_PATH) -> str:
-    """環境変数 `CCR_RUNNER_DIR` または `local_config.json` から既定 runner パスを読み込む。"""
+def _is_valid_runner_dir(candidate: Path) -> bool:
+    return candidate.is_dir() and (candidate / "scripts" / "run_batch.py").is_file()
+
+
+def load_default_runner_dir(*, config_path: Path = LOCAL_CONFIG_PATH, base_dir: Path = BASE_DIR) -> str:
+    """環境変数 `CCR_RUNNER_DIR`・`local_config.json`・clone位置基準の動的探索から既定 runner パスを返す。"""
     env_val = os.environ.get("CCR_RUNNER_DIR", "").strip()
     if env_val:
         return env_val
@@ -57,6 +61,17 @@ def load_default_runner_dir(*, config_path: Path = LOCAL_CONFIG_PATH) -> str:
                     return raw.strip()
         except (OSError, json.JSONDecodeError):
             logger.warning("local_config.json の読み込みに失敗しました: %s", config_path)
+    candidates = (
+        Path.cwd(),
+        base_dir,
+        base_dir.parent / "colab-cli-comfyui-runner",
+        base_dir.parent.parent / "colab-cli-comfyui-runner",
+        base_dir.parent.parent / "python" / "colab-cli-comfyui-runner",
+    )
+    for cand in candidates:
+        resolved = cand.resolve()
+        if _is_valid_runner_dir(resolved):
+            return str(resolved)
     return ""
 
 
@@ -270,6 +285,7 @@ class LocalServerHandler(BaseHTTPRequestHandler):
                     "version": "0.1.0",
                     "base_dir": str(BASE_DIR),
                     "default_runner_dir": load_default_runner_dir(),
+                    "default_prompts_dir": str(BASE_DIR / "data" / "prompts"),
                 }
             )
             return
