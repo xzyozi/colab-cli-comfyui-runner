@@ -181,6 +181,13 @@ class VideoPromptSaverServerTest(unittest.TestCase):
             self.assertTrue(cleared["cleared"])
             self.assertFalse(lock_path.is_file())
 
+    def test_build_launch_popen_kwargs_preserves_win32_console_stdin(self) -> None:
+        win_kwargs = server.build_launch_popen_kwargs(platform="win32")
+        self.assertIn("creationflags", win_kwargs)
+        self.assertNotIn("stdin", win_kwargs)
+        self.assertNotIn("stdout", win_kwargs)
+        self.assertNotIn("stderr", win_kwargs)
+
 
 if __name__ == "__main__":
     unittest.main()

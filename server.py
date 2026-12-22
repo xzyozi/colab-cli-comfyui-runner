@@ -458,6 +458,23 @@ def clear_stale_lock(
     }
 
 
+def build_launch_popen_kwargs(*, platform: str | None = None) -> dict[str, Any]:
+    """対話型コンソールでバッチを起動するための `subprocess.Popen` 引数を返す。
+
+    Windows では `CREATE_NEW_CONSOLE` と同時に `stdin=DEVNULL` を渡すと、
+    新規コンソール配下の `colab drivemount` の `sys.stdin` が NUL となり
+    Enter 待ちが即時 EOF で素通りする（HTTP 400 連続失敗）ため、標準入出力は指定しない。
+    """
+    target_platform = sys.platform if platform is None else platform
+    if target_platform == "win32":
+        return {"creationflags": int(getattr(subprocess, "CREATE_NEW_CONSOLE", 0x00000010))}
+    return {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+    }
+
+
 def _resolve_powershell_exe() -> str:
     return shutil.which("pwsh") or shutil.which("powershell") or "powershell.exe"
 
@@ -678,13 +695,7 @@ class LocalServerHandler(BaseHTTPRequestHandler):
             ps1_path = batch_path.with_suffix(".launch.ps1")
             ps1_path.write_text(ps1_content, encoding="utf-8-sig")
             pwsh_bin = _resolve_powershell_exe()
-            popen_kwargs: dict[str, Any] = {
-                "stdin": subprocess.DEVNULL,
-                "stdout": subprocess.DEVNULL,
-                "stderr": subprocess.DEVNULL,
-            }
-            if sys.platform == "win32":
-                popen_kwargs["creationflags"] = int(getattr(subprocess, "CREATE_NEW_CONSOLE", 0x00000010))
+            popen_kwargs = build_launch_popen_kwargs()
             try:
                 subprocess.Popen(
                     [pwsh_bin, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(ps1_path)],
