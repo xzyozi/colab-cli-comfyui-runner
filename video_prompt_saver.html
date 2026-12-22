@@ -1823,6 +1823,7 @@
             const [logsError, setLogsError] = React.useState('');
             const [liveStatus, setLiveStatus] = React.useState(null);
             const [isClearingLock, setIsClearingLock] = React.useState(false);
+            const [allowDriveSource, setAllowDriveSource] = React.useState(false);
             const prevRunningRef = React.useRef(false);
 
             const formatElapsed = (sec) => {
@@ -2207,9 +2208,16 @@
                 }
             };
 
+            const missingLocalDir = imageNames.length > 0 && !cfg.inputDir.trim();
+            const needsInputDirGuard = missingLocalDir && !allowDriveSource;
+
             const handleLaunchBatch = async () => {
                 if (liveStatus && liveStatus.can_launch === false) {
                     onNotify(liveStatus.block_reason || '別バッチ実行中または残存ロックがあるため起動できません');
+                    return;
+                }
+                if (needsInputDirGuard) {
+                    onNotify('ローカル画像フォルダのフルパスを入力してください（Drive 上の既存ファイルを使う場合はチェックをオン）');
                     return;
                 }
                 if (batchPreview.jobs.length === 0) {
@@ -2414,9 +2422,25 @@
                                         type="text"
                                         value={cfg.inputDir}
                                         onChange={e => setCfg(prev => ({ ...prev, inputDir: e.target.value }))}
-                                        placeholder="例: C:\path\to\images（空なら source: drive）"
-                                        className="w-full px-3 py-1.5 rounded border border-gray-300 dark:border-gray-600 bg-gray-50 dark:bg-gray-900 text-xs font-mono text-gray-800 dark:text-white"
+                                        placeholder="例: C:\path\to\images（未入力だとアップロードされません）"
+                                        className={`w-full px-3 py-1.5 rounded border text-xs font-mono text-gray-800 dark:text-white ${
+                                            needsInputDirGuard
+                                                ? 'border-amber-500 bg-amber-50 dark:bg-amber-950/30'
+                                                : 'border-gray-300 dark:border-gray-600 bg-gray-50 dark:bg-gray-900'
+                                        }`}
                                     />
+                                    {missingLocalDir && (
+                                        <div className="mt-1.5 p-2 rounded border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/30 text-[11px] text-amber-800 dark:text-amber-200 space-y-1">
+                                            <div>
+                                                <i className="fas fa-exclamation-triangle mr-1"></i>
+                                                ブラウザの制限でフォルダ選択だけではフルパスが取れません。未入力のままでは <code>source: &quot;drive&quot;</code> となり画像がアップロードされず、ComfyUI が <strong>HTTP 400</strong> で失敗します。
+                                            </div>
+                                            <label className="flex items-center gap-1.5 cursor-pointer select-none font-semibold">
+                                                <input type="checkbox" checked={allowDriveSource} onChange={e => setAllowDriveSource(e.target.checked)} />
+                                                <span>すでに ComfyUI / Drive 上に同名画像が存在する（<code>source: drive</code> を許可）</span>
+                                            </label>
+                                        </div>
+                                    )}
                                 </div>
                                 <div
                                     onDragOver={e => e.preventDefault()}
@@ -2606,12 +2630,12 @@
                                     <button
                                         type="button"
                                         onClick={handleLaunchBatch}
-                                        disabled={!serverOnline || isLaunching || launchBlocked || batchPreview.jobs.length === 0}
+                                        disabled={!serverOnline || isLaunching || launchBlocked || needsInputDirGuard || batchPreview.jobs.length === 0}
                                         className="px-4 py-2 rounded-lg text-xs font-bold bg-rose-600 hover:bg-rose-700 text-white shadow disabled:opacity-40 flex items-center gap-1.5"
-                                        title={launchBlocked ? (liveStatus.block_reason || '多重起動防止のため無効') : (serverOnline ? '別 PowerShell ウィンドウで本番実行を開始' : 'start_ui.ps1 経由で起動すると有効化')}
+                                        title={launchBlocked ? (liveStatus.block_reason || '多重起動防止のため無効') : needsInputDirGuard ? 'ローカル画像フォルダのフルパスを入力してください' : (serverOnline ? '別 PowerShell ウィンドウで本番実行を開始' : 'start_ui.ps1 経由で起動すると有効化')}
                                     >
-                                        <i className={`fas ${isLaunching ? 'fa-spinner fa-spin' : launchBlocked ? 'fa-lock' : 'fa-play'}`}></i>
-                                        {launchBlocked ? '起動不可（ロック中）' : 'PowerShell で本番実行'}
+                                        <i className={`fas ${isLaunching ? 'fa-spinner fa-spin' : (launchBlocked || needsInputDirGuard) ? 'fa-lock' : 'fa-play'}`}></i>
+                                        {launchBlocked ? '起動不可（ロック中）' : needsInputDirGuard ? '起動不可（画像フォルダ未入力）' : 'PowerShell で本番実行'}
                                     </button>
                                     <button
                                         type="button"
