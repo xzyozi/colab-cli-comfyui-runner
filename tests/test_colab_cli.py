@@ -108,6 +108,22 @@ def test_subprocess_colab_cli_runner_success_and_errors(monkeypatch: pytest.Monk
     with pytest.raises(VmProvisionError):
         runner.stop_session("ccr-1")
 
+    # google-colab-cli 本体がブラウザ起動済みの場合は二重で開かないこと
+    opened_urls.clear()
+    monkeypatch.setattr(
+        "colab_cli_comfyui_runner.colab_cli.subprocess.Popen",
+        lambda _cmd, **_kw: _FakeDrivemountPopen(
+            output=(
+                "[colab] REQUIRED: Google Drive Authorization needed.\n"
+                "https://accounts.google.com/o/oauth2/v2/auth?client_id=test&state=dup\n"
+                "[colab] Opened the authorization page in your default browser.\n"
+                "Press Enter after you have granted access... \n"
+            )
+        ),
+    )
+    runner.drivemount("ccr-1")
+    assert opened_urls == []
+
     # returncode=0 でも ANSI カラー付き ValueError: mount failed 出力時は失敗検知して再試行すること
     ansi_attempts = {"count": 0}
 

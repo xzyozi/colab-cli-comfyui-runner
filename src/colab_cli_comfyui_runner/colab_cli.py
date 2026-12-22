@@ -39,6 +39,8 @@ _DRIVEMOUNT_MAX_ATTEMPTS = 3
 _DRIVEMOUNT_RETRY_DELAY_SEC = 10.0
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 _DRIVE_AUTH_URL_RE = re.compile(r"(https://accounts\.google\.com/o/oauth2/v2/auth\S+)")
+_DRIVE_OPENED_MARKER = "Opened the authorization page"
+_DRIVE_PRESS_ENTER_MARKER = "Press Enter after you have granted access"
 _DRIVEMOUNT_FAILURE_MARKERS = (
     "ValueError: mount failed",
     "Drive credentials could not be propagated",
@@ -461,8 +463,18 @@ class SubprocessColabCliRunner:
 
         chunks: list[str] = []
         opened_urls: set[str] = set()
+        pending_auth_url: str | None = None
+        cli_opened_browser = False
+
+        def _maybe_open_pending() -> None:
+            nonlocal pending_auth_url
+            if pending_auth_url and not cli_opened_browser and pending_auth_url not in opened_urls:
+                opened_urls.add(pending_auth_url)
+                self._url_opener(pending_auth_url)
+            pending_auth_url = None
 
         def _pump_output() -> None:
+            nonlocal pending_auth_url, cli_opened_browser
             stream = proc.stdout
             if stream is None:
                 return
@@ -485,12 +497,27 @@ class SubprocessColabCliRunner:
                 line_buf += text
                 while "\n" in line_buf:
                     line, line_buf = line_buf.split("\n", 1)
-                    match = _DRIVE_AUTH_URL_RE.search(line)
-                    if match:
-                        auth_url = match.group(1)
-                        if auth_url not in opened_urls:
-                            opened_urls.add(auth_url)
-                            self._url_opener(auth_url)
+                    plain_line = _ANSI_ESCAPE_RE.sub("", line)
+                    if _DRIVE_OPENED_MARKER in plain_line:
+                        cli_opened_browser = True
+                        pending_auth_url = None
+                    match = _DRIVE_AUTH_URL_RE.search(plain_line)
+                    if match and not cli_opened_browser:
+                        pending_auth_url = match.group(1)
+                    if _DRIVE_PRESS_ENTER_MARKER in plain_line:
+                        _maybe_open_pending()
+                # 改行なしの "Press Enter..." 待機状態でも即座にフォールバック判定する
+                if line_buf:
+                    plain_tail = _ANSI_ESCAPE_RE.sub("", line_buf)
+                    if _DRIVE_OPENED_MARKER in plain_tail:
+                        cli_opened_browser = True
+                        pending_auth_url = None
+                    match = _DRIVE_AUTH_URL_RE.search(plain_tail)
+                    if match and not cli_opened_browser:
+                        pending_auth_url = match.group(1)
+                    if _DRIVE_PRESS_ENTER_MARKER in plain_tail:
+                        _maybe_open_pending()
+                        line_buf = ""
 
         reader = threading.Thread(target=_pump_output, daemon=True)
         reader.start()
