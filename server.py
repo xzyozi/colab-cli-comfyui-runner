@@ -1,0 +1,412 @@
+#!/usr/bin/env python3
+"""Video Prompt Manager 用の軽量ローカル起動サーバー（Python 標準ライブラリのみ）。
+
+- `127.0.0.1` のみバインドし、外部ネットワークへは公開しません。
+- `video_prompt_saver.html` の配信、バッチ JSON 保存、`--dry-run` 検証、
+  対話型 PowerShell ウィンドウでの本番起動、および `logs/batch_*.json` 閲覧を提供します。
+"""
+
+from __future__ import annotations
+
+import argparse
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import logging
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+from typing import Any
+from urllib.parse import parse_qs, urlparse
+import webbrowser
+
+BASE_DIR = Path(__file__).resolve().parent
+HTML_PATH = BASE_DIR / "video_prompt_saver.html"
+DEFAULT_HOST = "127.0.0.1"
+DEFAULT_PORT = 8787
+
+_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_VM_PROFILES_RE = re.compile(r"^[A-Za-z0-9_:, -]{0,80}$")
+
+logger = logging.getLogger("video_prompt_saver.server")
+
+
+def _configure_logging() -> None:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+        stream=sys.stderr,
+    )
+
+
+def _validate_runner_dir(raw_path: str) -> Path:
+    if not raw_path or not raw_path.strip():
+        raise ValueError("runner_dir を指定してください。")
+    runner_dir = Path(raw_path.strip()).expanduser().resolve()
+    if not runner_dir.is_dir():
+        raise ValueError(f"colab-cli-comfyui-runner ディレクトリが存在しません: {runner_dir}")
+    run_batch_py = runner_dir / "scripts" / "run_batch.py"
+    if not run_batch_py.is_file():
+        raise ValueError(f"scripts/run_batch.py が見つかりません: {runner_dir}")
+    return runner_dir
+
+
+def _validate_batch_dict(batch_obj: Any) -> tuple[str, dict[str, Any]]:
+    if not isinstance(batch_obj, dict):
+        raise ValueError("batch は JSON オブジェクトで指定してください。")
+    if batch_obj.get("schema_version") != "1.0":
+        raise ValueError("batch.schema_version は '1.0' である必要があります。")
+    batch_id = batch_obj.get("batch_id")
+    if not isinstance(batch_id, str) or not _ID_RE.match(batch_id):
+        raise ValueError("batch.batch_id は 1〜64 文字の英数字・_・- で指定してください。")
+    jobs = batch_obj.get("jobs")
+    if not isinstance(jobs, list) or not jobs:
+        raise ValueError("batch.jobs は 1 件以上の配列である必要があります。")
+    return batch_id, batch_obj
+
+
+def save_batch_json(runner_dir: Path, batch_obj: Any) -> tuple[str, Path]:
+    """検証済み BatchSpec JSON を `<runner_dir>/tmp_script/<batch_id>.json` へ保存する。"""
+    batch_id, validated = _validate_batch_dict(batch_obj)
+    out_dir = (runner_dir / "tmp_script").resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    target = (out_dir / f"{batch_id}.json").resolve()
+    if target.parent != out_dir:
+        raise ValueError("不正な出力パスが指定されました。")
+    target.write_text(json.dumps(validated, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return batch_id, target
+
+
+def _ps_quote(value: str) -> str:
+    return "'" + value.replace("'", "''") + "'"
+
+
+def build_launch_ps1(runner_dir: Path, batch_path: Path, *, vm_profiles: str = "") -> str:
+    """対話型 PowerShell ウィンドウで `scripts/run_batch.py` を起動するスクリプト本文を生成する。"""
+    cleaned_vm = vm_profiles.strip()
+    if cleaned_vm and not _VM_PROFILES_RE.match(cleaned_vm):
+        raise ValueError(f"vm_profiles に許可されていない文字が含まれています: {cleaned_vm!r}")
+    rel_batch = batch_path.resolve().relative_to(runner_dir.resolve()).as_posix()
+    lines = [
+        "$ErrorActionPreference = 'Continue'",
+        f"$RepoRoot = {_ps_quote(str(runner_dir.resolve()))}",
+        f"$BatchPath = {_ps_quote(rel_batch)}",
+        "Write-Host '=== Video Prompt Manager: Colab Batch Launch ===' -ForegroundColor Cyan",
+        'Write-Host "Repo : $RepoRoot"',
+        'Write-Host "Batch: $BatchPath"',
+    ]
+    if cleaned_vm:
+        lines.append(f"$VmProfiles = {_ps_quote(cleaned_vm)}")
+        lines.append('Write-Host "GPUs : $VmProfiles"')
+        lines.append(
+            "uv --directory $RepoRoot run --no-sync python scripts/run_batch.py "
+            "--batch $BatchPath --vm-profiles $VmProfiles"
+        )
+    else:
+        lines.append("uv --directory $RepoRoot run --no-sync python scripts/run_batch.py --batch $BatchPath")
+    lines.append("Write-Host ''")
+    lines.append("Write-Host '=== 終了しました。何かキーを押すとウィンドウを閉じます ===' -ForegroundColor Yellow")
+    lines.append("$null = $Host.UI.RawUI.ReadKey('NoEcho,IncludeKeyDown')")
+    return "\n".join(lines) + "\n"
+
+
+def list_execution_logs(runner_dir: Path, *, limit: int = 10) -> list[dict[str, Any]]:
+    """`<runner_dir>/logs/batch_*.json` を更新日時降順で読み込んでサマリ配列を返す。"""
+    logs_dir = runner_dir / "logs"
+    if not logs_dir.is_dir():
+        return []
+    files = sorted(
+        (p for p in logs_dir.glob("batch_*.json") if p.is_file()),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    results: list[dict[str, Any]] = []
+    for path in files[: max(1, min(limit, 50))]:
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        jobs = raw.get("jobs") if isinstance(raw.get("jobs"), list) else []
+        succeeded = sum(1 for j in jobs if isinstance(j, dict) and j.get("status") == "succeeded")
+        failed = sum(1 for j in jobs if isinstance(j, dict) and j.get("status") == "failed")
+        skipped = sum(1 for j in jobs if isinstance(j, dict) and j.get("status") == "skipped")
+        cu_before = raw.get("cu_before")
+        cu_after = raw.get("cu_after")
+        cu_consumed: float | None = None
+        if isinstance(cu_before, (int, float)) and isinstance(cu_after, (int, float)):
+            cu_consumed = round(float(cu_before) - float(cu_after), 2)
+        results.append(
+            {
+                "filename": path.name,
+                "execution_id": raw.get("execution_id"),
+                "batch_id": raw.get("batch_id"),
+                "status": raw.get("status"),
+                "started_at": raw.get("started_at"),
+                "ended_at": raw.get("ended_at"),
+                "cu_before": cu_before,
+                "cu_after": cu_after,
+                "cu_consumed": cu_consumed,
+                "succeeded_count": succeeded,
+                "failed_count": failed,
+                "skipped_count": skipped,
+                "job_count": len(jobs),
+                "jobs": [
+                    {
+                        "job_id": j.get("job_id"),
+                        "status": j.get("status"),
+                        "elapsed_sec": j.get("elapsed_sec"),
+                        "output_relpath": j.get("output_relpath"),
+                        "error_code": j.get("error_code"),
+                    }
+                    for j in jobs
+                    if isinstance(j, dict)
+                ],
+            }
+        )
+    return results
+
+
+def _resolve_powershell_exe() -> str:
+    return shutil.which("pwsh") or shutil.which("powershell") or "powershell.exe"
+
+
+def _resolve_uv_exe() -> str:
+    return shutil.which("uv") or "uv"
+
+
+def _is_allowed_origin(origin: str | None) -> str | None:
+    if not origin:
+        return None
+    if origin == "null":
+        return "null"
+    parsed = urlparse(origin)
+    if parsed.scheme == "http" and parsed.hostname in {"127.0.0.1", "localhost"}:
+        return origin
+    return None
+
+
+class LocalServerHandler(BaseHTTPRequestHandler):
+    """Video Prompt Manager ローカル API ハンドラ。"""
+
+    def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+        logger.info("%s - %s", self.address_string(), format % args)
+
+    def _send_cors_headers(self) -> None:
+        allowed = _is_allowed_origin(self.headers.get("Origin"))
+        if allowed:
+            self.send_header("Access-Control-Allow-Origin", allowed)
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type")
+            self.send_header("Vary", "Origin")
+
+    def _send_json(self, payload: dict[str, Any], status: HTTPStatus = HTTPStatus.OK) -> None:
+        body = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
+        self.send_response(status)
+        self._send_cors_headers()
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _read_json_body(self) -> dict[str, Any]:
+        raw_len = self.headers.get("Content-Length", "0")
+        length = int(raw_len)
+        if length <= 0 or length > 10 * 1024 * 1024:
+            raise ValueError("リクエストボディが空、または上限 (10MB) を超えています。")
+        raw = self.rfile.read(length)
+        data = json.loads(raw.decode("utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("JSON オブジェクトを送信してください。")
+        return data
+
+    def do_OPTIONS(self) -> None:  # noqa: N802
+        self.send_response(HTTPStatus.NO_CONTENT)
+        self._send_cors_headers()
+        self.end_headers()
+
+    def do_GET(self) -> None:  # noqa: N802
+        parsed = urlparse(self.path)
+        if parsed.path in {"/", "/video_prompt_saver.html"}:
+            if not HTML_PATH.is_file():
+                self._send_json({"ok": False, "error": "video_prompt_saver.html が見つかりません。"}, HTTPStatus.NOT_FOUND)
+                return
+            html = HTML_PATH.read_bytes()
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(html)))
+            self.end_headers()
+            self.wfile.write(html)
+            return
+
+        if parsed.path == "/api/health":
+            self._send_json(
+                {
+                    "ok": True,
+                    "server": "video_prompt_saver",
+                    "version": "0.1.0",
+                    "base_dir": str(BASE_DIR),
+                }
+            )
+            return
+
+        if parsed.path == "/api/logs":
+            qs = parse_qs(parsed.query)
+            raw_runner = (qs.get("runner_dir") or [""])[0]
+            raw_limit = (qs.get("limit") or ["10"])[0]
+            try:
+                runner_dir = _validate_runner_dir(raw_runner)
+                limit = int(raw_limit)
+                logs = list_execution_logs(runner_dir, limit=limit)
+            except ValueError as exc:
+                self._send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                return
+            self._send_json({"ok": True, "logs": logs})
+            return
+
+        self._send_json({"ok": False, "error": "Not found"}, HTTPStatus.NOT_FOUND)
+
+    def do_POST(self) -> None:  # noqa: N802
+        parsed = urlparse(self.path)
+        try:
+            body = self._read_json_body()
+            runner_dir = _validate_runner_dir(str(body.get("runner_dir") or ""))
+        except (ValueError, json.JSONDecodeError) as exc:
+            self._send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
+            return
+
+        if parsed.path == "/api/batch/save":
+            try:
+                batch_id, batch_path = save_batch_json(runner_dir, body.get("batch"))
+            except ValueError as exc:
+                self._send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                return
+            self._send_json({"ok": True, "batch_id": batch_id, "batch_path": str(batch_path)})
+            return
+
+        if parsed.path == "/api/batch/dry-run":
+            try:
+                batch_id, batch_path = save_batch_json(runner_dir, body.get("batch"))
+                vm_profiles = str(body.get("vm_profiles") or "").strip()
+                if vm_profiles and not _VM_PROFILES_RE.match(vm_profiles):
+                    raise ValueError("vm_profiles の形式が不正です。")
+            except ValueError as exc:
+                self._send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                return
+            rel_batch = batch_path.resolve().relative_to(runner_dir.resolve()).as_posix()
+            cmd = [
+                _resolve_uv_exe(),
+                "--directory",
+                str(runner_dir),
+                "run",
+                "--no-sync",
+                "python",
+                "scripts/run_batch.py",
+                "--batch",
+                rel_batch,
+                "--dry-run",
+            ]
+            if vm_profiles:
+                cmd.extend(["--vm-profiles", vm_profiles])
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=90,
+                    check=False,
+                )
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                self._send_json({"ok": False, "error": f"dry-run 実行失敗: {exc}"}, HTTPStatus.INTERNAL_SERVER_ERROR)
+                return
+            summary: dict[str, Any] | None = None
+            if proc.stdout.strip():
+                try:
+                    parsed_out = json.loads(proc.stdout)
+                    if isinstance(parsed_out, dict):
+                        summary = parsed_out
+                except json.JSONDecodeError:
+                    summary = None
+            self._send_json(
+                {
+                    "ok": proc.returncode == 0,
+                    "batch_id": batch_id,
+                    "batch_path": str(batch_path),
+                    "exit_code": proc.returncode,
+                    "summary": summary,
+                    "stdout": proc.stdout[-4000:],
+                    "stderr": proc.stderr[-4000:],
+                }
+            )
+            return
+
+        if parsed.path == "/api/batch/launch":
+            try:
+                batch_id, batch_path = save_batch_json(runner_dir, body.get("batch"))
+                vm_profiles = str(body.get("vm_profiles") or "").strip()
+                ps1_content = build_launch_ps1(runner_dir, batch_path, vm_profiles=vm_profiles)
+            except ValueError as exc:
+                self._send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                return
+            ps1_path = batch_path.with_suffix(".launch.ps1")
+            ps1_path.write_text(ps1_content, encoding="utf-8-sig")
+            pwsh_bin = _resolve_powershell_exe()
+            popen_kwargs: dict[str, Any] = {
+                "stdin": subprocess.DEVNULL,
+                "stdout": subprocess.DEVNULL,
+                "stderr": subprocess.DEVNULL,
+            }
+            if sys.platform == "win32":
+                popen_kwargs["creationflags"] = int(getattr(subprocess, "CREATE_NEW_CONSOLE", 0x00000010))
+            try:
+                subprocess.Popen(
+                    [pwsh_bin, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(ps1_path)],
+                    **popen_kwargs,
+                )
+            except OSError as exc:
+                self._send_json({"ok": False, "error": f"PowerShell 起動失敗: {exc}"}, HTTPStatus.INTERNAL_SERVER_ERROR)
+                return
+            self._send_json(
+                {
+                    "ok": True,
+                    "batch_id": batch_id,
+                    "batch_path": str(batch_path),
+                    "launcher_path": str(ps1_path),
+                }
+            )
+            return
+
+        self._send_json({"ok": False, "error": "Not found"}, HTTPStatus.NOT_FOUND)
+
+
+def main(argv: list[str] | None = None) -> int:
+    _configure_logging()
+    parser = argparse.ArgumentParser(description="Video Prompt Manager ローカル起動サーバー")
+    parser.add_argument("--host", default=DEFAULT_HOST, help="バインドホスト（既定: 127.0.0.1）")
+    parser.add_argument("--port", type=int, default=DEFAULT_PORT, help="ポート番号（既定: 8787）")
+    parser.add_argument("--no-browser", action="store_true", help="起動時にブラウザを自動で開かない")
+    args = parser.parse_args(argv)
+    if args.host not in {"127.0.0.1", "localhost"}:
+        logger.error("セキュリティのため 127.0.0.1 または localhost のみ指定できます。")
+        return 1
+
+    url = f"http://{args.host}:{args.port}/"
+    server = ThreadingHTTPServer((args.host, args.port), LocalServerHandler)
+    logger.info("Video Prompt Manager サーバー起動: %s (停止: Ctrl+C)", url)
+    if not args.no_browser:
+        webbrowser.open(url, new=2)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        logger.info("サーバーを停止します。")
+    finally:
+        server.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

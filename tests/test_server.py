@@ -1,0 +1,83 @@
+"""server.py の単体テスト（標準ライブラリ unittest）。"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import tempfile
+import unittest
+
+import server
+
+
+class VideoPromptSaverServerTest(unittest.TestCase):
+    def _make_fake_runner(self, root: Path) -> Path:
+        (root / "scripts").mkdir(parents=True)
+        (root / "scripts" / "run_batch.py").write_text("# stub\n", encoding="utf-8")
+        return root
+
+    def test_save_batch_json_valid_and_rejects_traversal(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            runner = self._make_fake_runner(Path(tmp))
+            batch = {
+                "schema_version": "1.0",
+                "batch_id": "test_batch_01",
+                "model_name": "minimax_h3",
+                "jobs": [{"job_id": "j1", "prompt": "hello"}],
+            }
+            batch_id, saved_path = server.save_batch_json(runner, batch)
+            self.assertEqual(batch_id, "test_batch_01")
+            self.assertTrue(saved_path.is_file())
+            self.assertEqual(saved_path.parent, (runner / "tmp_script").resolve())
+
+            with self.assertRaises(ValueError):
+                server.save_batch_json(runner, {**batch, "batch_id": "../evil"})
+            with self.assertRaises(ValueError):
+                server.save_batch_json(runner, {**batch, "schema_version": "9.9"})
+            with self.assertRaises(ValueError):
+                server.save_batch_json(runner, {**batch, "jobs": []})
+
+    def test_build_launch_ps1_quotes_and_rejects_injection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            runner = self._make_fake_runner(Path(tmp))
+            batch_path = runner / "tmp_script" / "ok_01.json"
+            batch_path.parent.mkdir(parents=True)
+            batch_path.write_text("{}", encoding="utf-8")
+
+            script = server.build_launch_ps1(runner, batch_path, vm_profiles="A100,G4,L4")
+            self.assertIn("--vm-profiles $VmProfiles", script)
+            self.assertIn("tmp_script/ok_01.json", script)
+
+            with self.assertRaises(ValueError):
+                server.build_launch_ps1(runner, batch_path, vm_profiles="A100; Remove-Item x")
+
+    def test_list_execution_logs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            runner = self._make_fake_runner(Path(tmp))
+            logs_dir = runner / "logs"
+            logs_dir.mkdir()
+            log_payload = {
+                "execution_id": "exec-1",
+                "batch_id": "b1",
+                "status": "completed",
+                "started_at": "2026-12-22T10:00:00+09:00",
+                "ended_at": "2026-12-22T10:30:00+09:00",
+                "cu_before": 730.0,
+                "cu_after": 728.5,
+                "jobs": [
+                    {"job_id": "j1", "status": "succeeded", "elapsed_sec": 900.0},
+                    {"job_id": "j2", "status": "failed", "elapsed_sec": 120.0, "error_code": "ERR-JOB"},
+                ],
+            }
+            (logs_dir / "batch_b1_exec-1.json").write_text(json.dumps(log_payload), encoding="utf-8")
+            (logs_dir / "batch_broken.json").write_text("{broken", encoding="utf-8")
+
+            entries = server.list_execution_logs(runner, limit=5)
+            self.assertEqual(len(entries), 1)
+            self.assertEqual(entries[0]["cu_consumed"], 1.5)
+            self.assertEqual(entries[0]["succeeded_count"], 1)
+            self.assertEqual(entries[0]["failed_count"], 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -40,7 +40,12 @@
 ## 動作要件・起動方法
 
 - **推奨ブラウザ**: Google Chrome 86+ / Microsoft Edge 86+（File System Access API 対応）
-- **起動**: [video_prompt_saver.html](./video_prompt_saver.html) を Chrome または Edge で開く
+- **通常起動（ファイル管理・JSON生成のみ）**: `video_prompt_saver.html` を Chrome / Edge で開く
+- **サーバー付き起動（UI から dry-run・PowerShell 実行・ログ閲覧まで使う場合）**:
+  ```powershell
+  pwsh -NoProfile -File "C:\Users\xzyoi\Desktop\code tmp\video_prompt_saver\start_ui.ps1"
+  ```
+  - Python 標準ライブラリのみで動作し、`127.0.0.1:8787` にのみバインドします。
 - **初回接続**: 上部の **「フォルダを選択」** から本フォルダ（または管理用フォルダ）を選択
 
 ---
