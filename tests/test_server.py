@@ -125,11 +125,61 @@ class VideoPromptSaverServerTest(unittest.TestCase):
             st = server.get_live_status(
                 runner,
                 active_command_getter=lambda: "colab new -s ccr-live --gpu G4",
+                pid_alive_checker=lambda _pid: True,
             )
+            self.assertEqual(st["state"], "running")
             self.assertTrue(st["is_running"])
+            self.assertFalse(st["can_launch"])
             self.assertEqual(st["phase"], "vm_provisioning")
             self.assertEqual(st["active_command"], "colab new -s ccr-live --gpu G4")
             self.assertEqual(st["job_count"], 1)
+
+    def test_get_live_status_detects_stale_lock_and_clears_safely(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            runner = self._make_fake_runner(Path(tmp))
+            (runner / "state").mkdir()
+            (runner / "logs").mkdir()
+            lock_path = runner / "state" / "active_batch.lock"
+            lock_path.write_text(
+                json.dumps(
+                    {
+                        "batch_id": "b_stale",
+                        "pid": 99999,
+                        "session_name": "ccr-stale",
+                        "acquired_at": "2026-12-22T14:10:00+09:00",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            st = server.get_live_status(
+                runner,
+                active_command_getter=lambda: None,
+                pid_alive_checker=lambda _pid: False,
+            )
+            self.assertEqual(st["state"], "stale_lock")
+            self.assertFalse(st["is_running"])
+            self.assertTrue(st["has_stale_lock"])
+            self.assertFalse(st["can_launch"])
+            self.assertEqual(st["lock_pid"], 99999)
+            self.assertFalse(st["lock_pid_alive"])
+
+            with self.assertRaises(RuntimeError):
+                server.clear_stale_lock(
+                    runner,
+                    active_command_getter=lambda: None,
+                    pid_alive_checker=lambda _pid: False,
+                    sessions_checker=lambda: ["ccr-stale"],
+                )
+            self.assertTrue(lock_path.is_file())
+
+            cleared = server.clear_stale_lock(
+                runner,
+                active_command_getter=lambda: None,
+                pid_alive_checker=lambda _pid: False,
+                sessions_checker=lambda: [],
+            )
+            self.assertTrue(cleared["cleared"])
+            self.assertFalse(lock_path.is_file())
 
 
 if __name__ == "__main__":

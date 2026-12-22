@@ -183,6 +183,7 @@ def list_execution_logs(runner_dir: Path, *, limit: int = 10) -> list[dict[str, 
                 "status": raw.get("status"),
                 "started_at": raw.get("started_at"),
                 "ended_at": raw.get("ended_at"),
+                "updated_at": datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc).astimezone().isoformat(timespec="seconds"),
                 "cu_before": cu_before,
                 "cu_after": cu_after,
                 "cu_consumed": cu_consumed,
@@ -209,6 +210,61 @@ def list_execution_logs(runner_dir: Path, *, limit: int = 10) -> list[dict[str, 
 _ACTIVE_BATCH_STATUSES = frozenset(
     {"initialized", "preflight_checked", "vm_provisioning", "env_restoring", "running", "stopping"}
 )
+
+
+def is_pid_alive(pid: int) -> bool:
+    """ローカルOS上で指定PIDのプロセスが生存しているかを判定する。"""
+    if pid <= 0:
+        return False
+    if sys.platform == "win32":
+        import ctypes
+
+        process_query_limited_info = 0x1000
+        still_active = 259
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        handle = kernel32.OpenProcess(process_query_limited_info, False, pid)
+        if not handle:
+            # ERROR_ACCESS_DENIED (5) means process exists but access is restricted.
+            return ctypes.get_last_error() == 5
+        try:
+            exit_code = ctypes.c_ulong()
+            if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return exit_code.value == still_active
+            return True
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def check_active_colab_sessions() -> list[str] | None:
+    """`colab sessions` を実行し、残存セッション名一覧を返す（失敗時は None）。"""
+    colab_bin = shutil.which("colab")
+    if not colab_bin:
+        return None
+    try:
+        proc = subprocess.run(
+            [colab_bin, "sessions"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    out = (proc.stdout or "") + "\n" + (proc.stderr or "")
+    if "No active sessions found" in out:
+        return []
+    if proc.returncode != 0:
+        return None
+    return re.findall(r"\bccr-[A-Za-z0-9-]+\b", out)
 
 
 def detect_active_colab_command() -> str | None:
@@ -243,8 +299,9 @@ def get_live_status(
     runner_dir: Path,
     *,
     active_command_getter: Any = detect_active_colab_command,
+    pid_alive_checker: Any = is_pid_alive,
 ) -> dict[str, Any]:
-    """`state/active_batch.lock`・最新 `logs/batch_*.json`・実行中 `colab` プロセスから現在状態を返す。"""
+    """`state/active_batch.lock` のPID生存確認・最新 `logs/batch_*.json`・実行中 `colab` から現在状態を返す。"""
     lock_path = runner_dir / "state" / "active_batch.lock"
     has_lock = lock_path.is_file()
     lock_info: dict[str, Any] | None = None
@@ -256,15 +313,55 @@ def get_live_status(
         except (OSError, json.JSONDecodeError):
             lock_info = None
 
+    raw_pid = lock_info.get("pid") if lock_info else None
+    lock_pid = raw_pid if isinstance(raw_pid, int) and not isinstance(raw_pid, bool) and raw_pid > 0 else None
+    lock_pid_alive: bool | None = bool(pid_alive_checker(lock_pid)) if (has_lock and lock_pid is not None) else None
+
     latest_logs = list_execution_logs(runner_dir, limit=1)
     latest = latest_logs[0] if latest_logs else None
     latest_status = str(latest.get("status") or "") if latest else ""
     is_log_active = latest_status in _ACTIVE_BATCH_STATUSES
     active_command = active_command_getter() if (has_lock or is_log_active) else None
 
-    is_running = bool(has_lock or (is_log_active and active_command))
+    has_stale_lock = False
+    block_reason = ""
+    batch_id = (latest.get("batch_id") if latest else None) or (lock_info.get("batch_id") if lock_info else None)
+
+    if has_lock and lock_pid_alive is True:
+        state = "running"
+        block_reason = f"バッチ {batch_id or '(不明)'} (PID={lock_pid}) が実行中のため多重起動できません。"
+    elif has_lock and active_command:
+        state = "running" if lock_pid is None else "external_running"
+        has_stale_lock = lock_pid_alive is False
+        block_reason = "colab.exe プロセスが実行中のため多重起動できません。"
+    elif has_lock and (lock_pid_alive is False or (lock_pid is None and not is_log_active)):
+        state = "stale_lock"
+        has_stale_lock = True
+        pid_note = f"PID={lock_pid} 終了済み" if lock_pid is not None else "PID情報なし"
+        block_reason = (
+            f"前回の残存ロックがあります ({batch_id or '(不明)'} / {pid_note})。"
+            "「残存ロックを解除」してから再実行してください。"
+        )
+    elif has_lock:
+        state = "running"
+        block_reason = f"バッチ {batch_id or '(不明)'} のロックが有効なため多重起動できません。"
+    elif active_command:
+        state = "external_running"
+        block_reason = "外部で colab.exe が実行中のため多重起動できません。"
+    elif latest_status in {"completed", "aborted"}:
+        state = latest_status
+    else:
+        state = "idle"
+
+    is_running = state in {"running", "external_running"}
+    can_launch = state in {"idle", "completed", "aborted"}
+
     phase = latest_status if latest else ("starting" if has_lock else "idle")
-    if not is_running and latest_status in {"completed", "aborted"}:
+    if state == "stale_lock":
+        phase = "stale_lock"
+    elif state == "external_running":
+        phase = "external_running"
+    elif not is_running and latest_status in {"completed", "aborted"}:
         phase = latest_status
     elif not is_running:
         phase = "idle"
@@ -289,13 +386,20 @@ def get_live_status(
             elapsed_sec = None
 
     return {
+        "state": state,
         "is_running": is_running,
+        "can_launch": can_launch,
+        "block_reason": block_reason,
         "has_lock": has_lock,
+        "has_stale_lock": has_stale_lock,
+        "lock_pid": lock_pid,
+        "lock_pid_alive": lock_pid_alive,
         "phase": phase,
-        "batch_id": (latest.get("batch_id") if latest else None) or (lock_info.get("batch_id") if lock_info else None),
+        "batch_id": batch_id,
         "session_name": lock_info.get("session_name") if lock_info else None,
         "started_at": started_at,
         "ended_at": latest.get("ended_at") if latest else None,
+        "last_log_updated_at": latest.get("updated_at") if latest else None,
         "elapsed_sec": elapsed_sec,
         "cu_before": latest.get("cu_before") if latest else None,
         "cu_after": latest.get("cu_after") if latest else None,
@@ -305,6 +409,52 @@ def get_live_status(
         "skipped_count": latest.get("skipped_count", 0) if latest else 0,
         "job_count": latest.get("job_count", 0) if latest else 0,
         "active_command": active_command,
+    }
+
+
+def clear_stale_lock(
+    runner_dir: Path,
+    *,
+    active_command_getter: Any = detect_active_colab_command,
+    pid_alive_checker: Any = is_pid_alive,
+    sessions_checker: Any = check_active_colab_sessions,
+) -> dict[str, Any]:
+    """PID終了済みかつアクティブColabセッションなしを確認できた場合のみ `active_batch.lock` を削除する。"""
+    lock_path = runner_dir / "state" / "active_batch.lock"
+    if not lock_path.is_file():
+        return {"ok": True, "cleared": False, "message": "残存ロックはありません。"}
+
+    st = get_live_status(
+        runner_dir,
+        active_command_getter=active_command_getter,
+        pid_alive_checker=pid_alive_checker,
+    )
+    if st["is_running"]:
+        raise RuntimeError(st["block_reason"] or "実行中のプロセスがあるためロックを解除できません。")
+    if not st["has_stale_lock"]:
+        raise RuntimeError("ロックの安全確認ができないため解除できません。")
+
+    sessions = sessions_checker()
+    session_name = st.get("session_name")
+    if sessions:
+        if session_name and session_name in sessions:
+            raise RuntimeError(
+                f"Colab サーバー上にセッション '{session_name}' が残存しています。"
+                f"先に `colab stop -s {session_name}` で停止してください。"
+            )
+        raise RuntimeError(
+            f"Colab サーバー上にアクティブなセッション ({', '.join(sessions)}) が残存しています。"
+            "ブラウザまたは `colab sessions` で確認してください。"
+        )
+
+    lock_path.unlink()
+    return {
+        "ok": True,
+        "cleared": True,
+        "cleared_batch_id": st.get("batch_id"),
+        "cleared_pid": st.get("lock_pid"),
+        "cleared_session_name": session_name,
+        "message": "残存ロックを解除しました。",
     }
 
 
@@ -497,7 +647,27 @@ class LocalServerHandler(BaseHTTPRequestHandler):
             )
             return
 
+        if parsed.path == "/api/status/clear-stale-lock":
+            try:
+                result = clear_stale_lock(runner_dir)
+            except RuntimeError as exc:
+                self._send_json({"ok": False, "error": str(exc)}, HTTPStatus.CONFLICT)
+                return
+            self._send_json(result)
+            return
+
         if parsed.path == "/api/batch/launch":
+            cur_status = get_live_status(runner_dir)
+            if not cur_status["can_launch"]:
+                self._send_json(
+                    {
+                        "ok": False,
+                        "error": cur_status["block_reason"] or "別バッチが実行中のため起動できません。",
+                        "status": cur_status,
+                    },
+                    HTTPStatus.CONFLICT,
+                )
+                return
             try:
                 batch_id, batch_path = save_batch_json(runner_dir, body.get("batch"))
                 vm_profiles = str(body.get("vm_profiles") or "").strip()
