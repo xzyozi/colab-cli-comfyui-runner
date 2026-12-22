@@ -25,6 +25,7 @@ import webbrowser
 
 BASE_DIR = Path(__file__).resolve().parent
 HTML_PATH = BASE_DIR / "video_prompt_saver.html"
+LOCAL_CONFIG_PATH = BASE_DIR / "local_config.json"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8787
 
@@ -42,10 +43,30 @@ def _configure_logging() -> None:
     )
 
 
+def load_default_runner_dir(*, config_path: Path = LOCAL_CONFIG_PATH) -> str:
+    """環境変数 `CCR_RUNNER_DIR` または `local_config.json` から既定 runner パスを読み込む。"""
+    env_val = os.environ.get("CCR_RUNNER_DIR", "").strip()
+    if env_val:
+        return env_val
+    if config_path.is_file():
+        try:
+            data = json.loads(config_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                raw = data.get("runner_dir")
+                if isinstance(raw, str) and raw.strip():
+                    return raw.strip()
+        except (OSError, json.JSONDecodeError):
+            logger.warning("local_config.json の読み込みに失敗しました: %s", config_path)
+    return ""
+
+
 def _validate_runner_dir(raw_path: str) -> Path:
-    if not raw_path or not raw_path.strip():
-        raise ValueError("runner_dir を指定してください。")
-    runner_dir = Path(raw_path.strip()).expanduser().resolve()
+    effective = raw_path.strip() if raw_path else ""
+    if not effective:
+        effective = load_default_runner_dir()
+    if not effective:
+        raise ValueError("runner_dir を指定してください（または local_config.json / CCR_RUNNER_DIR を設定）。")
+    runner_dir = Path(effective).expanduser().resolve()
     if not runner_dir.is_dir():
         raise ValueError(f"colab-cli-comfyui-runner ディレクトリが存在しません: {runner_dir}")
     run_batch_py = runner_dir / "scripts" / "run_batch.py"
@@ -248,6 +269,7 @@ class LocalServerHandler(BaseHTTPRequestHandler):
                     "server": "video_prompt_saver",
                     "version": "0.1.0",
                     "base_dir": str(BASE_DIR),
+                    "default_runner_dir": load_default_runner_dir(),
                 }
             )
             return

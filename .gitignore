@@ -1,4 +1,5 @@
 # Data & local files
+local_config.json
 data/prompts.json
 data/videos/*
 !data/videos/.gitkeep

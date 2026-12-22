@@ -78,6 +78,12 @@ class VideoPromptSaverServerTest(unittest.TestCase):
             self.assertEqual(entries[0]["succeeded_count"], 1)
             self.assertEqual(entries[0]["failed_count"], 1)
 
+    def test_load_default_runner_dir_from_local_config(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "local_config.json"
+            cfg.write_text(json.dumps({"runner_dir": "C:\\dummy\\runner"}), encoding="utf-8")
+            self.assertEqual(server.load_default_runner_dir(config_path=cfg), "C:\\dummy\\runner")
+
 
 if __name__ == "__main__":
     unittest.main()
