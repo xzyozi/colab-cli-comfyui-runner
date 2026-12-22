@@ -1821,6 +1821,31 @@
             const [isLaunching, setIsLaunching] = React.useState(false);
             const [execLogs, setExecLogs] = React.useState([]);
             const [logsError, setLogsError] = React.useState('');
+            const [liveStatus, setLiveStatus] = React.useState(null);
+            const prevRunningRef = React.useRef(false);
+
+            const formatElapsed = (sec) => {
+                if (sec == null) return '-';
+                const m = Math.floor(sec / 60);
+                const s = sec % 60;
+                return m >= 60 ? `${Math.floor(m / 60)}時間${m % 60}分` : `${m}分${String(s).padStart(2, '0')}秒`;
+            };
+
+            const phaseLabel = (phase) => {
+                const map = {
+                    idle: '待機中',
+                    starting: '起動処理中',
+                    initialized: '初期化中',
+                    preflight_checked: '事前確認完了',
+                    vm_provisioning: 'GPU 割当 / Drive 認証待機中',
+                    env_restoring: '環境復元 / ComfyUI 起動中',
+                    running: '動画生成中',
+                    stopping: 'VM 停止 / 後処理中',
+                    completed: '直近バッチ完了',
+                    aborted: '直近バッチ中断'
+                };
+                return map[phase] || phase || '待機中';
+            };
 
             const checkServerHealth = React.useCallback(async (quiet = false) => {
                 try {
@@ -1874,17 +1899,39 @@
                 }
             }, [serverUrl, cfg.runnerRepoPath]);
 
+            const fetchLiveStatus = React.useCallback(async (runnerOverride = '') => {
+                const targetRunner = (runnerOverride || cfg.runnerRepoPath || '').trim();
+                if (!targetRunner || targetRunner.includes('C:\\path\\to\\') || targetRunner.includes('<')) return;
+                try {
+                    const q = encodeURIComponent(targetRunner);
+                    const res = await fetch(`${serverUrl}/api/status?runner_dir=${q}`);
+                    const data = await res.json();
+                    if (!res.ok || !data.ok) return;
+                    setLiveStatus(data);
+                    if (prevRunningRef.current && !data.is_running) {
+                        fetchExecLogs(targetRunner);
+                    }
+                    prevRunningRef.current = Boolean(data.is_running);
+                } catch (_) { }
+            }, [serverUrl, cfg.runnerRepoPath, fetchExecLogs]);
+
             React.useEffect(() => {
                 (async () => {
                     const { ok, defaultRunner } = await checkServerHealth(true);
                     if (ok) {
                         const target = defaultRunner || cfg.runnerRepoPath;
                         if (target && !target.includes('C:\\path\\to\\') && !target.includes('<')) {
-                            await fetchExecLogs(target);
+                            await Promise.all([fetchExecLogs(target), fetchLiveStatus(target)]);
                         }
                     }
                 })();
             }, []);
+
+            React.useEffect(() => {
+                if (!serverOnline) return;
+                const id = setInterval(() => { fetchLiveStatus(); }, 5000);
+                return () => clearInterval(id);
+            }, [serverOnline, fetchLiveStatus]);
 
             React.useEffect(() => {
                 localStorage.setItem(BATCH_CONFIG_KEY, JSON.stringify(cfg));
@@ -2148,6 +2195,7 @@
                         return;
                     }
                     onNotify(`PowerShell ウィンドウを起動しました (${data.batch_id})`);
+                    setTimeout(() => { fetchLiveStatus(); }, 1500);
                 } catch (err) {
                     onNotify(`通信エラー: ${err.message}`);
                 } finally {
@@ -2159,6 +2207,67 @@
 
             return (
                 <div className="space-y-6">
+                    {/* Live Status Banner */}
+                    {serverOnline && liveStatus && (
+                        <section className={`rounded-xl border p-4 shadow-sm flex flex-col gap-2 transition-colors ${
+                            liveStatus.is_running
+                                ? 'bg-sky-50 dark:bg-sky-950/40 border-sky-300 dark:border-sky-700'
+                                : liveStatus.phase === 'aborted'
+                                    ? 'bg-amber-50 dark:bg-amber-950/30 border-amber-300 dark:border-amber-700'
+                                    : liveStatus.phase === 'completed'
+                                        ? 'bg-emerald-50 dark:bg-emerald-950/30 border-emerald-300 dark:border-emerald-700'
+                                        : 'bg-white dark:bg-dark-card border-gray-200 dark:border-dark-border'
+                        }`}>
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                                <div className="flex items-center gap-2.5">
+                                    {liveStatus.is_running ? (
+                                        <i className="fas fa-spinner fa-spin text-sky-600 dark:text-sky-400 text-lg"></i>
+                                    ) : liveStatus.phase === 'completed' ? (
+                                        <i className="fas fa-check-circle text-emerald-600 dark:text-emerald-400 text-lg"></i>
+                                    ) : liveStatus.phase === 'aborted' ? (
+                                        <i className="fas fa-exclamation-triangle text-amber-600 dark:text-amber-400 text-lg"></i>
+                                    ) : (
+                                        <i className="fas fa-pause-circle text-gray-400 text-lg"></i>
+                                    )}
+                                    <div>
+                                        <div className="text-sm font-bold text-gray-800 dark:text-white flex items-center gap-2 flex-wrap">
+                                            <span>{liveStatus.is_running ? '実行中' : '待機中'}：{phaseLabel(liveStatus.phase)}</span>
+                                            {liveStatus.batch_id && (
+                                                <span className="text-[11px] font-mono px-2 py-0.5 rounded bg-black/5 dark:bg-white/10 text-gray-700 dark:text-gray-200">
+                                                    {liveStatus.batch_id}
+                                                </span>
+                                            )}
+                                        </div>
+                                        <div className="text-xs text-gray-600 dark:text-gray-300 flex flex-wrap gap-3 mt-0.5 font-mono">
+                                            <span>経過: {formatElapsed(liveStatus.elapsed_sec)}</span>
+                                            <span>進捗: {liveStatus.succeeded_count}/{liveStatus.job_count} 完了{liveStatus.failed_count > 0 ? ` / ${liveStatus.failed_count} 失敗` : ''}</span>
+                                            {liveStatus.cu_consumed != null && <span>消費: {liveStatus.cu_consumed.toFixed(2)} CU</span>}
+                                        </div>
+                                    </div>
+                                </div>
+                                <button
+                                    type="button"
+                                    onClick={() => fetchLiveStatus()}
+                                    className="px-2.5 py-1 rounded text-xs font-semibold bg-white/80 dark:bg-gray-800 border border-gray-300 dark:border-gray-600 hover:bg-gray-100"
+                                >
+                                    <i className="fas fa-sync-alt mr-1"></i>状態更新
+                                </button>
+                            </div>
+                            {liveStatus.job_count > 0 && liveStatus.is_running && (
+                                <div className="w-full h-2 rounded-full bg-gray-200 dark:bg-gray-700 overflow-hidden">
+                                    <div
+                                        className="h-full bg-sky-500 transition-all duration-500"
+                                        style={{ width: `${Math.min(100, Math.round(((liveStatus.succeeded_count + liveStatus.failed_count + liveStatus.skipped_count) / liveStatus.job_count) * 100))}%` }}
+                                    />
+                                </div>
+                            )}
+                            {liveStatus.active_command && (
+                                <div className="text-[11px] font-mono bg-gray-900 text-sky-300 px-2.5 py-1.5 rounded truncate" title={liveStatus.active_command}>
+                                    &gt; {liveStatus.active_command}
+                                </div>
+                            )}
+                        </section>
+                    )}
                     <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
                         {/* Left: Prompts & Images Selection */}
                         <div className="lg:col-span-5 space-y-6">

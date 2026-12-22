@@ -94,6 +94,43 @@ class VideoPromptSaverServerTest(unittest.TestCase):
             found = server.load_default_runner_dir(config_path=missing_cfg, base_dir=fake_base)
             self.assertEqual(found, str(fake_runner.resolve()))
 
+    def test_get_live_status_running_and_completed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            runner = self._make_fake_runner(Path(tmp))
+            (runner / "state").mkdir()
+            (runner / "logs").mkdir()
+            (runner / "state" / "active_batch.lock").write_text(
+                json.dumps(
+                    {
+                        "batch_id": "b_live",
+                        "session_name": "ccr-live",
+                        "acquired_at": "2026-12-22T13:00:00+09:00",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (runner / "logs" / "batch_b_live_1.json").write_text(
+                json.dumps(
+                    {
+                        "execution_id": "1",
+                        "batch_id": "b_live",
+                        "status": "vm_provisioning",
+                        "started_at": "2026-12-22T13:00:00+09:00",
+                        "cu_before": 726.65,
+                        "jobs": [{"job_id": "j1", "status": "pending"}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            st = server.get_live_status(
+                runner,
+                active_command_getter=lambda: "colab new -s ccr-live --gpu G4",
+            )
+            self.assertTrue(st["is_running"])
+            self.assertEqual(st["phase"], "vm_provisioning")
+            self.assertEqual(st["active_command"], "colab new -s ccr-live --gpu G4")
+            self.assertEqual(st["job_count"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

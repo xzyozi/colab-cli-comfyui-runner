@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -205,6 +206,108 @@ def list_execution_logs(runner_dir: Path, *, limit: int = 10) -> list[dict[str, 
     return results
 
 
+_ACTIVE_BATCH_STATUSES = frozenset(
+    {"initialized", "preflight_checked", "vm_provisioning", "env_restoring", "running", "stopping"}
+)
+
+
+def detect_active_colab_command() -> str | None:
+    """実行中の `colab` サブコマンド文字列を高速に取得する（Windows 用、失敗時は None）。"""
+    if sys.platform != "win32":
+        return None
+    try:
+        proc = subprocess.run(
+            [
+                _resolve_powershell_exe(),
+                "-NoProfile",
+                "-Command",
+                (
+                    "Get-CimInstance Win32_Process -Filter \"Name='colab.exe'\" "
+                    "| Select-Object -First 1 -ExpandProperty CommandLine"
+                ),
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=4,
+            check=False,
+        )
+        cmd = proc.stdout.strip()
+        return cmd if cmd else None
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def get_live_status(
+    runner_dir: Path,
+    *,
+    active_command_getter: Any = detect_active_colab_command,
+) -> dict[str, Any]:
+    """`state/active_batch.lock`・最新 `logs/batch_*.json`・実行中 `colab` プロセスから現在状態を返す。"""
+    lock_path = runner_dir / "state" / "active_batch.lock"
+    has_lock = lock_path.is_file()
+    lock_info: dict[str, Any] | None = None
+    if has_lock:
+        try:
+            loaded_lock = json.loads(lock_path.read_text(encoding="utf-8"))
+            if isinstance(loaded_lock, dict):
+                lock_info = loaded_lock
+        except (OSError, json.JSONDecodeError):
+            lock_info = None
+
+    latest_logs = list_execution_logs(runner_dir, limit=1)
+    latest = latest_logs[0] if latest_logs else None
+    latest_status = str(latest.get("status") or "") if latest else ""
+    is_log_active = latest_status in _ACTIVE_BATCH_STATUSES
+    active_command = active_command_getter() if (has_lock or is_log_active) else None
+
+    is_running = bool(has_lock or (is_log_active and active_command))
+    phase = latest_status if latest else ("starting" if has_lock else "idle")
+    if not is_running and latest_status in {"completed", "aborted"}:
+        phase = latest_status
+    elif not is_running:
+        phase = "idle"
+
+    started_at = (latest.get("started_at") if latest else None) or (lock_info.get("acquired_at") if lock_info else None)
+    elapsed_sec: int | None = None
+    if started_at:
+        try:
+            started_dt = datetime.fromisoformat(str(started_at))
+            if started_dt.tzinfo is None:
+                started_dt = started_dt.replace(tzinfo=timezone.utc)
+            end_ref = (
+                datetime.now(timezone.utc)
+                if is_running
+                else datetime.fromisoformat(str(latest["ended_at"])) if latest and latest.get("ended_at") else None
+            )
+            if end_ref is not None:
+                if end_ref.tzinfo is None:
+                    end_ref = end_ref.replace(tzinfo=timezone.utc)
+                elapsed_sec = max(0, int((end_ref - started_dt).total_seconds()))
+        except ValueError:
+            elapsed_sec = None
+
+    return {
+        "is_running": is_running,
+        "has_lock": has_lock,
+        "phase": phase,
+        "batch_id": (latest.get("batch_id") if latest else None) or (lock_info.get("batch_id") if lock_info else None),
+        "session_name": lock_info.get("session_name") if lock_info else None,
+        "started_at": started_at,
+        "ended_at": latest.get("ended_at") if latest else None,
+        "elapsed_sec": elapsed_sec,
+        "cu_before": latest.get("cu_before") if latest else None,
+        "cu_after": latest.get("cu_after") if latest else None,
+        "cu_consumed": latest.get("cu_consumed") if latest else None,
+        "succeeded_count": latest.get("succeeded_count", 0) if latest else 0,
+        "failed_count": latest.get("failed_count", 0) if latest else 0,
+        "skipped_count": latest.get("skipped_count", 0) if latest else 0,
+        "job_count": latest.get("job_count", 0) if latest else 0,
+        "active_command": active_command,
+    }
+
+
 def _resolve_powershell_exe() -> str:
     return shutil.which("pwsh") or shutil.which("powershell") or "powershell.exe"
 
@@ -302,6 +405,18 @@ class LocalServerHandler(BaseHTTPRequestHandler):
                 self._send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
                 return
             self._send_json({"ok": True, "logs": logs})
+            return
+
+        if parsed.path == "/api/status":
+            qs = parse_qs(parsed.query)
+            raw_runner = (qs.get("runner_dir") or [""])[0]
+            try:
+                runner_dir = _validate_runner_dir(raw_runner)
+                st = get_live_status(runner_dir)
+            except ValueError as exc:
+                self._send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                return
+            self._send_json({"ok": True, **st})
             return
 
         self._send_json({"ok": False, "error": "Not found"}, HTTPStatus.NOT_FOUND)
