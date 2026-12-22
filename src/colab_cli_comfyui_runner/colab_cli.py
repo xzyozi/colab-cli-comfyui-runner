@@ -142,6 +142,50 @@ def _build_setup_tar_bytes(files: Sequence[Path], required_drive_assets: Sequenc
     return buf.getvalue()
 
 
+def bring_browser_to_foreground() -> bool:
+    """既に起動中の Chrome / Edge ウィンドウを前面化する（二重タブ起動なしで認可画面を見せる）。"""
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        windll = getattr(ctypes, "windll", None)
+        winfunctype = getattr(ctypes, "WINFUNCTYPE", None)
+        if windll is None or winfunctype is None:
+            return False
+        user32 = windll.user32
+        matched_hwnd: list[int] = []
+        target_keywords = ("sign in", "google accounts", "ログイン", "google chrome", "microsoft edge")
+
+        @winfunctype(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
+        def _enum_cb(hwnd: int, _lparam: int) -> bool:
+            if not user32.IsWindowVisible(hwnd):
+                return True
+            length = user32.GetWindowTextLengthW(hwnd)
+            if length <= 0:
+                return True
+            buf = ctypes.create_unicode_buffer(length + 1)
+            user32.GetWindowTextW(hwnd, buf, length + 1)
+            title = buf.value.lower()
+            if any(k in title for k in target_keywords):
+                matched_hwnd.append(hwnd)
+                if any(k in title for k in ("sign in", "google accounts", "ログイン")):
+                    return False
+            return True
+
+        user32.EnumWindows(_enum_cb, 0)
+        if not matched_hwnd:
+            return False
+        hwnd = matched_hwnd[0]
+        user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+        user32.SetForegroundWindow(hwnd)
+        return True
+    except Exception:
+        logger.warning("既存ブラウザウィンドウの前面化に失敗しました。", exc_info=True)
+        return False
+
+
 def _is_ssh_429(stderr_text: str) -> bool:
     return any(marker in stderr_text for marker in _SSH_429_MARKERS)
 
@@ -350,15 +394,18 @@ class SubprocessColabCliRunner:
         executable: str = "colab",
         *,
         url_opener: Callable[[str], bool] | None = None,
+        window_focuser: Callable[[], bool] | None = None,
     ) -> None:
         """ランナーを初期化する。
 
         Args:
             executable: `colab` CLI実行コマンド名。
             url_opener: Drive認可URLをブラウザで開くコールバック（省略時は前面起動ヘルパー）。
+            window_focuser: 既に開かれた認可ブラウザウィンドウを前面化するコールバック。
         """
         self._executable = executable
         self._url_opener: Callable[[str], bool] = url_opener or open_url_in_foreground
+        self._window_focuser: Callable[[], bool] = window_focuser or bring_browser_to_foreground
 
     def _run(
         self,
@@ -473,6 +520,13 @@ class SubprocessColabCliRunner:
                 self._url_opener(pending_auth_url)
             pending_auth_url = None
 
+        def _mark_cli_opened() -> None:
+            nonlocal cli_opened_browser, pending_auth_url
+            if not cli_opened_browser:
+                cli_opened_browser = True
+                pending_auth_url = None
+                self._window_focuser()
+
         def _pump_output() -> None:
             nonlocal pending_auth_url, cli_opened_browser
             stream = proc.stdout
@@ -499,8 +553,7 @@ class SubprocessColabCliRunner:
                     line, line_buf = line_buf.split("\n", 1)
                     plain_line = _ANSI_ESCAPE_RE.sub("", line)
                     if _DRIVE_OPENED_MARKER in plain_line:
-                        cli_opened_browser = True
-                        pending_auth_url = None
+                        _mark_cli_opened()
                     match = _DRIVE_AUTH_URL_RE.search(plain_line)
                     if match and not cli_opened_browser:
                         pending_auth_url = match.group(1)
@@ -510,8 +563,7 @@ class SubprocessColabCliRunner:
                 if line_buf:
                     plain_tail = _ANSI_ESCAPE_RE.sub("", line_buf)
                     if _DRIVE_OPENED_MARKER in plain_tail:
-                        cli_opened_browser = True
-                        pending_auth_url = None
+                        _mark_cli_opened()
                     match = _DRIVE_AUTH_URL_RE.search(plain_tail)
                     if match and not cli_opened_browser:
                         pending_auth_url = match.group(1)
