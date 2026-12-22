@@ -58,6 +58,7 @@ logger = logging.getLogger(__name__)
 _CONSECUTIVE_FAILURE_LIMIT = 2
 _MAX_STOP_RETRIES = 3
 _MAX_API_TRANSIENT_RETRIES = 3
+_JOB_HEARTBEAT_INTERVAL_SEC = 60.0
 
 
 def _resolve_ssh_key_path(explicit: Path | None) -> Path:
@@ -258,6 +259,10 @@ def deliver_and_restore_env(
         確立された `TunnelHandle`（`local_port` 省略時は `None`）。
     """
     files_to_send = [payload.setup_script_path, *payload.dependency_files]
+    logger.info(
+        "環境復元を開始します (setup.sh / ComfyUI 起動は初回 5〜13 分かかります): session=%s",
+        payload.session_name,
+    )
     combined_setup = getattr(ssh, "deliver_and_run_setup", None)
     if callable(combined_setup):
         combined_setup(
@@ -277,15 +282,19 @@ def deliver_and_restore_env(
             drive_root=payload.drive_root,
             required_drive_assets=payload.required_drive_assets,
         )
+    logger.info("環境復元・ComfyUI 起動コマンドが完了しました: session=%s", payload.session_name)
     tunnel: TunnelHandle | None = None
     if local_port is not None:
+        logger.info("SSH ポート転送を開通中: 127.0.0.1:%d -> 8188", local_port)
         tunnel = ssh.start_tunnel(
             payload.session_name,
             payload.ssh_key_path,
             local_port=local_port,
             remote_port=8188,
         )
+    logger.info("ComfyUI Ready 応答を待機中...")
     api_client.wait_ready()
+    logger.info("ComfyUI Ready 確認完了。ジョブ投入へ進みます。")
     return tunnel
 
 
@@ -347,9 +356,36 @@ def submit_and_monitor_job(
         uploaded_local_assets=uploaded_local_assets,
     )
     client_id = f"{submit_dto.execution_id}-{submit_dto.job.job_id}"
+    logger.info(
+        "ジョブ投入開始: job_id=%s, seed=%s, duration=%ss (上限=%ss)",
+        submit_dto.job.job_id,
+        submit_dto.resolved_params.get("seed"),
+        submit_dto.resolved_params.get("duration_sec"),
+        submit_dto.timeout_sec,
+    )
     prompt_id = _submit_with_retry(api_client, workflow, client_id=client_id)
-    outputs = api_client.wait_for_completion(prompt_id, client_id=client_id, timeout_sec=submit_dto.timeout_sec)
+    logger.info("動画生成待機開始: job_id=%s, prompt_id=%s", submit_dto.job.job_id, prompt_id)
+    stop_heartbeat = threading.Event()
+
+    def _heartbeat() -> None:
+        while not stop_heartbeat.wait(_JOB_HEARTBEAT_INTERVAL_SEC):
+            waited = int(max(0.0, clock() - started))
+            logger.info(
+                "動画生成中... job_id=%s 経過 %ds / 上限 %ds",
+                submit_dto.job.job_id,
+                waited,
+                submit_dto.timeout_sec,
+            )
+
+    hb_thread = threading.Thread(target=_heartbeat, daemon=True)
+    hb_thread.start()
+    try:
+        outputs = api_client.wait_for_completion(prompt_id, client_id=client_id, timeout_sec=submit_dto.timeout_sec)
+    finally:
+        stop_heartbeat.set()
+        hb_thread.join(timeout=1.0)
     elapsed = max(0.0, clock() - started)
+    logger.info("ジョブ完了: job_id=%s, elapsed=%.1fs", submit_dto.job.job_id, elapsed)
     output_relpath = outputs[0] if outputs else submit_dto.output_prefix
     return JobResultDto(
         job_id=submit_dto.job.job_id,
