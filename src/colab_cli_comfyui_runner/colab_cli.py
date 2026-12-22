@@ -41,6 +41,7 @@ _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 _DRIVE_AUTH_URL_RE = re.compile(r"(https://accounts\.google\.com/o/oauth2/v2/auth\S+)")
 _DRIVE_OPENED_MARKER = "Opened the authorization page"
 _DRIVE_PRESS_ENTER_MARKER = "Press Enter after you have granted access"
+_DRIVE_MOUNTED_MARKER = "Mounted at /content/drive"
 _DRIVEMOUNT_FAILURE_MARKERS = (
     "ValueError: mount failed",
     "Drive credentials could not be propagated",
@@ -183,6 +184,41 @@ def bring_browser_to_foreground() -> bool:
         return True
     except Exception:
         logger.warning("既存ブラウザウィンドウの前面化に失敗しました。", exc_info=True)
+        return False
+
+
+def send_desktop_notification(title: str, message: str) -> bool:
+    """Windows トースト通知を非同期送信する（非 Windows / 失敗時は静かに False）。"""
+    if sys.platform != "win32":
+        return False
+    pwsh_bin = shutil.which("powershell") or shutil.which("pwsh")
+    if pwsh_bin is None:
+        return False
+    safe_title = title.replace("'", "''")
+    safe_msg = message.replace("'", "''")
+    ps_script = (
+        "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, "
+        "ContentType = WindowsRuntime] > $null; "
+        "$tpl = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent("
+        "[Windows.UI.Notifications.ToastTemplateType]::ToastText02); "
+        "$nodes = $tpl.GetElementsByTagName('text'); "
+        f"$nodes.Item(0).AppendChild($tpl.CreateTextNode('{safe_title}')) > $null; "
+        f"$nodes.Item(1).AppendChild($tpl.CreateTextNode('{safe_msg}')) > $null; "
+        "$toast = [Windows.UI.Notifications.ToastNotification]::new($tpl); "
+        "[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier("
+        "'Colab ComfyUI Runner').Show($toast)"
+    )
+    try:
+        subprocess.Popen(
+            [pwsh_bin, "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps_script],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        return True
+    except OSError:
+        logger.warning("デスクトップ通知の送信に失敗しました。", exc_info=True)
         return False
 
 
@@ -395,6 +431,7 @@ class SubprocessColabCliRunner:
         *,
         url_opener: Callable[[str], bool] | None = None,
         window_focuser: Callable[[], bool] | None = None,
+        notifier: Callable[[str, str], bool] | None = None,
     ) -> None:
         """ランナーを初期化する。
 
@@ -402,10 +439,12 @@ class SubprocessColabCliRunner:
             executable: `colab` CLI実行コマンド名。
             url_opener: Drive認可URLをブラウザで開くコールバック（省略時は前面起動ヘルパー）。
             window_focuser: 既に開かれた認可ブラウザウィンドウを前面化するコールバック。
+            notifier: デスクトップ通知送信コールバック（省略時は Windows トースト）。
         """
         self._executable = executable
         self._url_opener: Callable[[str], bool] = url_opener or open_url_in_foreground
         self._window_focuser: Callable[[], bool] = window_focuser or bring_browser_to_foreground
+        self._notifier: Callable[[str, str], bool] = notifier or send_desktop_notification
 
     def _run(
         self,
@@ -512,6 +551,23 @@ class SubprocessColabCliRunner:
         opened_urls: set[str] = set()
         pending_auth_url: str | None = None
         cli_opened_browser = False
+        notified_auth = False
+        notified_mounted = False
+
+        def _notify_once(kind: str) -> None:
+            nonlocal notified_auth, notified_mounted
+            if kind == "auth" and not notified_auth:
+                notified_auth = True
+                self._notifier(
+                    "Colab Drive 認証が必要です",
+                    "ブラウザで許可を完了し、PowerShell で Enter を押してください。",
+                )
+            elif kind == "mounted" and not notified_mounted:
+                notified_mounted = True
+                self._notifier(
+                    "Colab Drive マウント完了",
+                    "環境復元・動画生成へ自動で進みます。",
+                )
 
         def _maybe_open_pending() -> None:
             nonlocal pending_auth_url
@@ -519,6 +575,7 @@ class SubprocessColabCliRunner:
                 opened_urls.add(pending_auth_url)
                 self._url_opener(pending_auth_url)
             pending_auth_url = None
+            _notify_once("auth")
 
         def _mark_cli_opened() -> None:
             nonlocal cli_opened_browser, pending_auth_url
@@ -559,6 +616,8 @@ class SubprocessColabCliRunner:
                         pending_auth_url = match.group(1)
                     if _DRIVE_PRESS_ENTER_MARKER in plain_line:
                         _maybe_open_pending()
+                    if _DRIVE_MOUNTED_MARKER in plain_line:
+                        _notify_once("mounted")
                 # 改行なしの "Press Enter..." 待機状態でも即座にフォールバック判定する
                 if line_buf:
                     plain_tail = _ANSI_ESCAPE_RE.sub("", line_buf)
@@ -569,6 +628,9 @@ class SubprocessColabCliRunner:
                         pending_auth_url = match.group(1)
                     if _DRIVE_PRESS_ENTER_MARKER in plain_tail:
                         _maybe_open_pending()
+                        line_buf = ""
+                    elif _DRIVE_MOUNTED_MARKER in plain_tail:
+                        _notify_once("mounted")
                         line_buf = ""
 
         reader = threading.Thread(target=_pump_output, daemon=True)
@@ -606,6 +668,11 @@ class SubprocessColabCliRunner:
             if returncode == 0 and failed_marker is None:
                 return
             if attempt < _DRIVEMOUNT_MAX_ATTEMPTS:
+                reason = failed_marker or f"code={returncode}"
+                self._notifier(
+                    "Colab Drive マウント再試行",
+                    f"失敗 ({reason}) のため再試行します ({attempt}/{_DRIVEMOUNT_MAX_ATTEMPTS})。",
+                )
                 logger.warning(
                     "colab drivemount が失敗 (code=%d, marker=%s) したため %.1f秒後に再試行します (%d/%d)。",
                     returncode,
@@ -1007,4 +1074,5 @@ __all__ = [
     "open_url_in_foreground",
     "parse_cu_usage",
     "parse_sessions",
+    "send_desktop_notification",
 ]

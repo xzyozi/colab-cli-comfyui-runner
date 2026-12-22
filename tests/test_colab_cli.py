@@ -68,14 +68,20 @@ def test_subprocess_colab_cli_runner_success_and_errors(monkeypatch: pytest.Monk
     monkeypatch.setattr("colab_cli_comfyui_runner.colab_cli.subprocess.run", _fake_run)
     monkeypatch.setattr("colab_cli_comfyui_runner.colab_cli.subprocess.Popen", _fake_popen)
     focus_calls: list[int] = []
+    notifications: list[tuple[str, str]] = []
 
     def _record_focus() -> bool:
         focus_calls.append(1)
         return True
 
+    def _record_notify(title: str, message: str) -> bool:
+        notifications.append((title, message))
+        return True
+
     runner = SubprocessColabCliRunner(
         url_opener=_record_open,
         window_focuser=_record_focus,
+        notifier=_record_notify,
     )
 
     assert runner.get_usage() == 123.5
@@ -133,6 +139,7 @@ def test_subprocess_colab_cli_runner_success_and_errors(monkeypatch: pytest.Monk
     runner.drivemount("ccr-1")
     assert opened_urls == []
     assert len(focus_calls) == 1
+    assert any("認証" in title for title, _ in notifications)
 
     # returncode=0 でも ANSI カラー付き ValueError: mount failed 出力時は失敗検知して再試行すること
     ansi_attempts = {"count": 0}
