@@ -23,6 +23,10 @@
   - 直積パターン数の表示、ランダム 1 件抽選プレビュー、展開結果コピー
 - **`.txt` 書き出し（`--prompts-dir` / `--prompt-file` 連携）**:
   - 個別ダウンロード、または接続フォルダの `data/prompts/` へ一括書き出し
+- **別画面「バッチ処理」タブ**:
+  - 対象プロンプト複数選択 × 対象画像フォルダ自動読込（Chrome/Edge）× `repeats` / `loop_order` / `expand_mode`（`random` / `cartesian` / `none`）× GPU プロファイル切替
+  - 展開ジョブ一覧プレビュー（`dir_batch.py` 互換 `job_id`、推定所要時間・CU、`max_batch_duration_sec` 超過警告）
+  - `BatchSpec schema_version: "1.0"` JSON ダウンロード＆PowerShell 実行コマンド自動生成・コピー
 - **動画 / サムネイル管理**:
   - `.mp4` / `.webm` / `.mov` / `.png` / `.jpg` / `.webp` の登録・再生・モーダル表示（`←` / `→` / `Esc` 操作対応）
   - `.prompt.txt` サイドカーファイルの同時ドロップまたは読込による自動反映

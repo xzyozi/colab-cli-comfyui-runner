@@ -94,6 +94,61 @@
         const SLOT_REGEX = /\{([^{}|]+(?:\|[^{}|]+)+)\}/;
         const MAX_CARTESIAN_VARIANTS = 256;
         const OLLAMA_CONFIG_KEY = 'vps_ollama_config_v1';
+        const BATCH_CONFIG_KEY = 'vps_batch_config_v1';
+        const DEFAULT_VM_PROFILE_OPTIONS = ['A100', 'G4', 'A100:hm', 'L4'];
+
+        const expandCartesianVariants = (template, maxVariants = MAX_CARTESIAN_VARIANTS) => {
+            if (!SLOT_REGEX.test(template || '')) return [template || ''];
+            let variants = [template];
+            let guard = 0;
+            while (guard++ < 100) {
+                const next = [];
+                let changed = false;
+                for (const item of variants) {
+                    const match = SLOT_REGEX.exec(item);
+                    if (!match) {
+                        next.push(item);
+                        continue;
+                    }
+                    changed = true;
+                    const opts = match[1].split('|').map(s => s.trim());
+                    for (const opt of opts) {
+                        next.push(item.slice(0, match.index) + opt + item.slice(match.index + match[0].length));
+                        if (next.length > maxVariants) {
+                            throw new Error(`スロット直積展開の上限 (${maxVariants} 件) を超えました`);
+                        }
+                    }
+                }
+                variants = next;
+                if (!changed) return Array.from(new Set(variants));
+            }
+            return Array.from(new Set(variants));
+        };
+
+        const simpleHash8 = (text) => {
+            let h = 2166136261;
+            for (let i = 0; i < text.length; i++) {
+                h ^= text.charCodeAt(i);
+                h = Math.imul(h, 16777619);
+            }
+            return (h >>> 0).toString(16).padStart(8, '0').slice(0, 8);
+        };
+
+        const buildSafeJobId = (rawKey, prefix = 'i2v') => {
+            const digest = simpleHash8(rawKey);
+            const cleanedPrefix = (prefix || 'job').replace(/[^A-Za-z0-9_-]+/g, '_').replace(/^_+|_+$/g, '') || 'job';
+            const cleanedStem = (rawKey || '').replace(/[^A-Za-z0-9_-]+/g, '_').replace(/^_+|_+$/g, '');
+            const maxLen = Math.max(1, 64 - cleanedPrefix.length - digest.length - 2);
+            const trimmed = cleanedStem.slice(0, maxLen).replace(/_+$/g, '');
+            return trimmed ? `${cleanedPrefix}_${trimmed}_${digest}` : `${cleanedPrefix}_${digest}`;
+        };
+
+        const joinWinPath = (dirPath, fileName) => {
+            const cleanDir = (dirPath || '').trim().replace(/[\\/]+$/g, '');
+            if (!cleanDir) return fileName;
+            const sep = cleanDir.includes('/') && !cleanDir.includes('\\') ? '/' : '\\';
+            return `${cleanDir}${sep}${fileName}`;
+        };
 
         const SECTION_SNIPPETS = {
             subject_definitions: [
@@ -580,6 +635,7 @@
 
         // --- 6. Header ---
         const Header = ({
+            activeTab, onTabChange,
             isConnected, onConnect, onReconnect, savedHandleAvailable,
             isDark, toggleDarkMode, searchTerm, onSearchChange,
             sortOrder, onSortChange, selectedModelFilter, onModelFilterChange,
@@ -593,29 +649,55 @@
                             <h1 className="text-2xl font-bold text-gray-800 dark:text-dark-text flex items-center whitespace-nowrap">
                                 <i className="fas fa-film text-emerald-500 mr-2"></i>Video Prompt Manager
                             </h1>
-                            <div className="flex flex-col sm:flex-row gap-2 w-full md:w-auto">
-                                <div className="relative flex-grow md:w-64">
-                                    <input
-                                        type="text"
-                                        value={searchTerm}
-                                        onChange={e => onSearchChange(e.target.value)}
-                                        placeholder="検索 (タイトル / 本文 / タグ)..."
-                                        className="w-full pl-9 pr-3 py-2 rounded-full border border-gray-300 dark:border-gray-600 bg-gray-50 dark:bg-gray-700 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500 dark:text-white"
-                                    />
-                                    <i className="fas fa-search absolute left-3 top-2.5 text-gray-400"></i>
-                                </div>
-                                <select
-                                    value={sortOrder}
-                                    onChange={e => onSortChange(e.target.value)}
-                                    className="px-3 py-2 rounded-full border border-gray-300 dark:border-gray-600 bg-gray-50 dark:bg-gray-700 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500 dark:text-white cursor-pointer"
+                            <div className="inline-flex rounded-lg overflow-hidden border border-gray-300 dark:border-gray-600 text-xs font-bold shrink-0">
+                                <button
+                                    type="button"
+                                    onClick={() => onTabChange('manage')}
+                                    className={`px-3.5 py-2 transition flex items-center gap-1.5 ${
+                                        activeTab === 'manage'
+                                            ? 'bg-emerald-600 text-white'
+                                            : 'bg-gray-50 dark:bg-gray-800 text-gray-600 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-700'
+                                    }`}
                                 >
-                                    <option value="newest">新しい順</option>
-                                    <option value="oldest">古い順</option>
-                                    <option value="title_asc">タイトル A-Z</option>
-                                    <option value="title_desc">タイトル Z-A</option>
-                                    <option value="duration_desc">尺が長い順</option>
-                                </select>
+                                    <i className="fas fa-list"></i>プロンプト管理
+                                </button>
+                                <button
+                                    type="button"
+                                    onClick={() => onTabChange('batch')}
+                                    className={`px-3.5 py-2 transition flex items-center gap-1.5 ${
+                                        activeTab === 'batch'
+                                            ? 'bg-indigo-600 text-white'
+                                            : 'bg-gray-50 dark:bg-gray-800 text-gray-600 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-700'
+                                    }`}
+                                >
+                                    <i className="fas fa-layer-group"></i>バッチ処理
+                                </button>
                             </div>
+                            {activeTab === 'manage' && (
+                                <div className="flex flex-col sm:flex-row gap-2 w-full md:w-auto">
+                                    <div className="relative flex-grow md:w-64">
+                                        <input
+                                            type="text"
+                                            value={searchTerm}
+                                            onChange={e => onSearchChange(e.target.value)}
+                                            placeholder="検索 (タイトル / 本文 / タグ)..."
+                                            className="w-full pl-9 pr-3 py-2 rounded-full border border-gray-300 dark:border-gray-600 bg-gray-50 dark:bg-gray-700 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500 dark:text-white"
+                                        />
+                                        <i className="fas fa-search absolute left-3 top-2.5 text-gray-400"></i>
+                                    </div>
+                                    <select
+                                        value={sortOrder}
+                                        onChange={e => onSortChange(e.target.value)}
+                                        className="px-3 py-2 rounded-full border border-gray-300 dark:border-gray-600 bg-gray-50 dark:bg-gray-700 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500 dark:text-white cursor-pointer"
+                                    >
+                                        <option value="newest">新しい順</option>
+                                        <option value="oldest">古い順</option>
+                                        <option value="title_asc">タイトル A-Z</option>
+                                        <option value="title_desc">タイトル Z-A</option>
+                                        <option value="duration_desc">尺が長い順</option>
+                                    </select>
+                                </div>
+                            )}
                         </div>
 
                         <div className="flex gap-2 items-center flex-wrap justify-end w-full lg:w-auto">
@@ -1682,8 +1764,588 @@
             );
         };
 
+        // --- 11.5 Batch Processing Screen ---
+        const BatchView = ({ items, isConnected, promptsDirHandle, onNotify }) => {
+            const [cfg, setCfg] = React.useState(() => {
+                try {
+                    const saved = JSON.parse(localStorage.getItem(BATCH_CONFIG_KEY) || '{}');
+                    return {
+                        runnerRepoPath: saved.runnerRepoPath || 'C:\\path\\to\\colab-cli-comfyui-runner',
+                        inputDir: saved.inputDir || '',
+                        promptsDirPath: saved.promptsDirPath || '',
+                        batchId: saved.batchId || '',
+                        modelName: saved.modelName || 'minimax_h3',
+                        assetKey: saved.assetKey || 'first_frame',
+                        repeats: saved.repeats || 1,
+                        loopOrder: saved.loopOrder || 'image-first',
+                        expandMode: saved.expandMode || 'random',
+                        expandSeed: saved.expandSeed ?? '',
+                        durationSec: saved.durationSec || 10,
+                        width: saved.width || 768,
+                        height: saved.height || 1344,
+                        maxBatchDurationSec: saved.maxBatchDurationSec || 7200,
+                        minRequiredCu: saved.minRequiredCu || 5.0,
+                        vmProfiles: saved.vmProfiles || 'A100,G4,A100:hm'
+                    };
+                } catch (_) {
+                    return {
+                        runnerRepoPath: 'C:\\path\\to\\colab-cli-comfyui-runner',
+                        inputDir: '',
+                        promptsDirPath: '',
+                        batchId: '',
+                        modelName: 'minimax_h3',
+                        assetKey: 'first_frame',
+                        repeats: 1,
+                        loopOrder: 'image-first',
+                        expandMode: 'random',
+                        expandSeed: '',
+                        durationSec: 10,
+                        width: 768,
+                        height: 1344,
+                        maxBatchDurationSec: 7200,
+                        minRequiredCu: 5.0,
+                        vmProfiles: 'A100,G4,A100:hm'
+                    };
+                }
+            });
+            const [selectedIds, setSelectedIds] = React.useState(() => items.map(it => it.id));
+            const [imageNames, setImageNames] = React.useState([]);
+            const [manualImageInput, setManualImageInput] = React.useState('');
+            const [previewNonce, setPreviewNonce] = React.useState(0);
+
+            React.useEffect(() => {
+                localStorage.setItem(BATCH_CONFIG_KEY, JSON.stringify(cfg));
+            }, [cfg]);
+
+            React.useEffect(() => {
+                setSelectedIds(prev => {
+                    const valid = new Set(items.map(it => it.id));
+                    const kept = prev.filter(id => valid.has(id));
+                    return kept.length > 0 ? kept : items.map(it => it.id);
+                });
+            }, [items]);
+
+            const toggleId = (id) => {
+                setSelectedIds(prev => prev.includes(id) ? prev.filter(x => x !== id) : [...prev, id]);
+            };
+
+            const toggleVmProfile = (profile) => {
+                const list = cfg.vmProfiles.split(',').map(s => s.trim()).filter(Boolean);
+                const next = list.includes(profile) ? list.filter(p => p !== profile) : [...list, profile];
+                setCfg(prev => ({ ...prev, vmProfiles: next.join(',') }));
+            };
+
+            const pickImageFolder = async () => {
+                if (!window.showDirectoryPicker) {
+                    onNotify('フォルダ自動取得は Chrome / Edge で利用できます');
+                    return;
+                }
+                try {
+                    const handle = await window.showDirectoryPicker({ mode: 'read' });
+                    const found = [];
+                    for await (const [name, entry] of handle.entries()) {
+                        if (entry.kind === 'file' && /\.(png|jpe?g|webp)$/i.test(name)) {
+                            found.push(name);
+                        }
+                    }
+                    found.sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase()));
+                    setImageNames(found);
+                    onNotify(`フォルダ "${handle.name}" から画像 ${found.length} 件を取得しました`);
+                } catch (err) {
+                    if (err?.name !== 'AbortError') onNotify('画像フォルダの読み込みに失敗しました');
+                }
+            };
+
+            const handleImageFilesPicked = (fileList) => {
+                const names = Array.from(fileList || [])
+                    .map(f => f.name)
+                    .filter(n => /\.(png|jpe?g|webp)$/i.test(n));
+                if (names.length === 0) return;
+                setImageNames(prev => Array.from(new Set([...prev, ...names])).sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase())));
+                onNotify(`画像 ${names.length} 件を追加しました`);
+            };
+
+            const addManualImages = () => {
+                const tokens = manualImageInput.split(/[\r\n,]+/).map(s => s.trim()).filter(Boolean);
+                if (!tokens.length) return;
+                setImageNames(prev => Array.from(new Set([...prev, ...tokens])));
+                setManualImageInput('');
+            };
+
+            const selectedPrompts = React.useMemo(
+                () => items.filter(it => selectedIds.includes(it.id)),
+                [items, selectedIds]
+            );
+
+            const batchPreview = React.useMemo(() => {
+                const repeats = Math.max(1, Number(cfg.repeats) || 1);
+                const imgList = imageNames.length > 0 ? imageNames : ['<example.png>'];
+                const promptEntries = [];
+                try {
+                    for (const p of selectedPrompts) {
+                        if (cfg.expandMode === 'cartesian') {
+                            const variants = expandCartesianVariants(p.prompt);
+                            variants.forEach((v, idx) => {
+                                promptEntries.push({
+                                    label: variants.length > 1 ? `${p.title}_v${idx + 1}` : p.title,
+                                    text: v,
+                                    sourceTitle: p.title
+                                });
+                            });
+                        } else {
+                            promptEntries.push({ label: p.title, text: p.prompt, sourceTitle: p.title });
+                        }
+                    }
+                } catch (err) {
+                    return { jobs: [], estimatedSec: 0, estimatedCu: 0, exceedsLimit: false, usingPlaceholderImage: imageNames.length === 0, expandError: err.message };
+                }
+
+                const combos = [];
+                if (cfg.loopOrder === 'prompt-first') {
+                    for (const pe of promptEntries) {
+                        for (const img of imgList) {
+                            for (let r = 1; r <= repeats; r++) combos.push({ img, pe, r });
+                        }
+                    }
+                } else {
+                    for (const img of imgList) {
+                        for (const pe of promptEntries) {
+                            for (let r = 1; r <= repeats; r++) combos.push({ img, pe, r });
+                        }
+                    }
+                }
+
+                const idPrefix = cfg.assetKey === 'first_frame' ? 'i2v' : 'job';
+                const jobs = combos.map(({ img, pe, r }) => {
+                    const finalPrompt = cfg.expandMode === 'random' ? expandRandomOnce(pe.text) : pe.text;
+                    const baseName = img.replace(/\.[^.]+$/, '');
+                    const keyParts = [baseName];
+                    if (promptEntries.length > 1) keyParts.push(pe.label);
+                    if (repeats > 1) keyParts.push(`r${r}`);
+                    const resolvedPath = cfg.inputDir.trim() ? joinWinPath(cfg.inputDir, img) : img;
+                    return {
+                        job_id: buildSafeJobId(keyParts.join('__'), idPrefix),
+                        image_name: img,
+                        prompt_label: pe.label,
+                        repeat: r,
+                        prompt: finalPrompt,
+                        width: Number(cfg.width) || 768,
+                        height: Number(cfg.height) || 1344,
+                        duration_sec: Number(cfg.durationSec) || 10,
+                        input_assets: {
+                            [cfg.assetKey]: {
+                                source: cfg.inputDir.trim() ? 'local' : 'drive',
+                                path: resolvedPath
+                            }
+                        }
+                    };
+                });
+
+                // Measured baseline (L4, 10s): job 1 ~26.5 min (cold), job 2+ ~16 min (warm), ~2.05 CU/hr
+                const estimatedSec = jobs.length === 0 ? 0 : 1590 + Math.max(0, jobs.length - 1) * 960;
+                const estimatedCu = estimatedSec > 0 ? Number((((estimatedSec + 600) / 3600) * 2.05).toFixed(2)) : 0;
+                const exceedsLimit = estimatedSec > (Number(cfg.maxBatchDurationSec) || 7200);
+                return { jobs, estimatedSec, estimatedCu, exceedsLimit, usingPlaceholderImage: imageNames.length === 0, expandError: '' };
+            }, [selectedPrompts, imageNames, cfg, previewNonce]);
+
+            const makeBatchJsonObject = () => {
+                const now = new Date();
+                const pad = n => String(n).padStart(2, '0');
+                const autoId = `vps_batch_${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}_${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+                return {
+                    schema_version: '1.0',
+                    batch_id: (cfg.batchId || '').trim() || autoId,
+                    model_name: cfg.modelName,
+                    max_batch_duration_sec: Math.min(14400, Math.max(600, Number(cfg.maxBatchDurationSec) || 7200)),
+                    min_required_cu: Math.max(0.1, Number(cfg.minRequiredCu) || 5.0),
+                    jobs: batchPreview.jobs.map(j => ({
+                        job_id: j.job_id,
+                        prompt: j.prompt,
+                        width: j.width,
+                        height: j.height,
+                        duration_sec: j.duration_sec,
+                        input_assets: j.input_assets
+                    }))
+                };
+            };
+
+            const handleDownloadBatchJson = () => {
+                if (batchPreview.jobs.length === 0) {
+                    onNotify('対象プロンプトを 1 件以上選択してください');
+                    return;
+                }
+                const obj = makeBatchJsonObject();
+                downloadTextFile(`${obj.batch_id}.json`, JSON.stringify(obj, null, 2) + '\n', 'application/json;charset=utf-8');
+                onNotify(`${obj.batch_id}.json (${obj.jobs.length} ジョブ) を保存しました`);
+            };
+
+            const handleExportSelectedTxt = async () => {
+                if (!promptsDirHandle) {
+                    onNotify('先に上部でフォルダを接続してください');
+                    return;
+                }
+                if (selectedPrompts.length === 0) {
+                    onNotify('対象プロンプトを選択してください');
+                    return;
+                }
+                for (const p of selectedPrompts) {
+                    const fname = slugifyFilename(p.title, p.id);
+                    await writeTextHandle(promptsDirHandle, fname, p.prompt.trim() + '\n');
+                }
+                onNotify(`data/prompts/ へ ${selectedPrompts.length} 件の .txt を書き出しました`);
+            };
+
+            const runBatchCommand = React.useMemo(() => {
+                const repo = cfg.runnerRepoPath.trim() || 'C:\\path\\to\\colab-cli-comfyui-runner';
+                const vmArg = cfg.vmProfiles.trim() ? ` --vm-profiles ${cfg.vmProfiles.trim()}` : '';
+                const bName = `${(cfg.batchId || 'vps_batch').trim()}.json`;
+                return `uv --directory "${repo}" run --no-sync python scripts/run_batch.py --batch "<保存先>${bName.startsWith('\\') ? '' : '\\'}${bName}"${vmArg}`;
+            }, [cfg]);
+
+            const runDirCommand = React.useMemo(() => {
+                const repo = cfg.runnerRepoPath.trim() || 'C:\\path\\to\\colab-cli-comfyui-runner';
+                const inDir = cfg.inputDir.trim() || '<画像フォルダ>';
+                const pDir = cfg.promptsDirPath.trim() || '<video_prompt_saver>\\data\\prompts';
+                const vmArg = cfg.vmProfiles.trim() ? ` --vm-profiles ${cfg.vmProfiles.trim()}` : '';
+                const seedArg = cfg.expandSeed !== '' ? ` --expand-seed ${cfg.expandSeed}` : '';
+                return [
+                    `uv --directory "${repo}" run --no-sync python scripts/run_i2v_dir.py`,
+                    `--input-dir "${inDir}"`,
+                    `--prompts-dir "${pDir}"`,
+                    `--model-name ${cfg.modelName}`,
+                    `--asset-key ${cfg.assetKey}`,
+                    `--duration-sec ${cfg.durationSec}`,
+                    `--repeats ${cfg.repeats}`,
+                    `--loop-order ${cfg.loopOrder}`,
+                    `--expand-mode ${cfg.expandMode}${seedArg}`,
+                    `--max-batch-duration-sec ${cfg.maxBatchDurationSec}`,
+                    vmArg.trim()
+                ].filter(Boolean).join(' ');
+            }, [cfg]);
+
+            const activeVmList = cfg.vmProfiles.split(',').map(s => s.trim()).filter(Boolean);
+
+            return (
+                <div className="space-y-6">
+                    <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+                        {/* Left: Prompts & Images Selection */}
+                        <div className="lg:col-span-5 space-y-6">
+                            <section className="bg-white dark:bg-dark-card rounded-xl shadow-sm border border-gray-200 dark:border-dark-border p-4 space-y-3">
+                                <div className="flex items-center justify-between">
+                                    <h2 className="text-sm font-bold text-gray-800 dark:text-white flex items-center gap-2">
+                                        <i className="fas fa-check-square text-indigo-500"></i>
+                                        1. 対象プロンプト ({selectedPrompts.length}/{items.length})
+                                    </h2>
+                                    <div className="flex gap-1.5 text-[11px]">
+                                        <button type="button" onClick={() => setSelectedIds(items.map(i => i.id))} className="px-2 py-0.5 rounded bg-gray-100 dark:bg-gray-700 hover:bg-gray-200 dark:hover:bg-gray-600">全選択</button>
+                                        <button type="button" onClick={() => setSelectedIds([])} className="px-2 py-0.5 rounded bg-gray-100 dark:bg-gray-700 hover:bg-gray-200 dark:hover:bg-gray-600">解除</button>
+                                    </div>
+                                </div>
+                                {items.length === 0 ? (
+                                    <p className="text-xs text-gray-400 py-4 text-center">「プロンプト管理」タブでプロンプトを登録してください。</p>
+                                ) : (
+                                    <div className="max-h-64 overflow-y-auto prompt-scroll space-y-1.5 pr-1">
+                                        {items.map(it => {
+                                            const checked = selectedIds.includes(it.id);
+                                            const slotInfo = analyzeSlots(it.prompt);
+                                            const mDef = getModelDef(it.modelType);
+                                            return (
+                                                <label
+                                                    key={it.id}
+                                                    className={`flex items-start gap-2.5 p-2 rounded-lg border cursor-pointer transition ${
+                                                        checked
+                                                            ? 'border-indigo-400 bg-indigo-50/70 dark:bg-indigo-950/40 dark:border-indigo-700'
+                                                            : 'border-gray-200 dark:border-gray-700 hover:bg-gray-50 dark:hover:bg-gray-800/60'
+                                                    }`}
+                                                >
+                                                    <input type="checkbox" checked={checked} onChange={() => toggleId(it.id)} className="mt-0.5" />
+                                                    <div className="min-w-0 flex-1">
+                                                        <div className="flex items-center gap-1.5 flex-wrap">
+                                                            <span className="text-xs font-bold text-gray-800 dark:text-white truncate">{it.title}</span>
+                                                            <span className={`px-1.5 py-0.2 rounded text-[9px] font-bold border ${mDef.badge}`}>{mDef.label}</span>
+                                                            {slotInfo.slotCount > 0 && (
+                                                                <span className="px-1.5 rounded text-[9px] font-bold bg-emerald-600 text-white">{slotInfo.slotCount}枠</span>
+                                                            )}
+                                                        </div>
+                                                        <p className="text-[10px] text-gray-500 dark:text-gray-400 line-clamp-1 font-mono mt-0.5">{it.prompt}</p>
+                                                    </div>
+                                                </label>
+                                            );
+                                        })}
+                                    </div>
+                                )}
+                            </section>
+
+                            <section className="bg-white dark:bg-dark-card rounded-xl shadow-sm border border-gray-200 dark:border-dark-border p-4 space-y-3">
+                                <div className="flex items-center justify-between gap-2">
+                                    <h2 className="text-sm font-bold text-gray-800 dark:text-white flex items-center gap-2">
+                                        <i className="fas fa-images text-emerald-500"></i>
+                                        2. 対象画像 ({imageNames.length} 件)
+                                    </h2>
+                                    <div className="flex gap-1.5 text-[11px]">
+                                        <button type="button" onClick={pickImageFolder} className="px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-700 text-white font-semibold">
+                                            <i className="fas fa-folder-open mr-1"></i>フォルダ読込
+                                        </button>
+                                        {imageNames.length > 0 && (
+                                            <button type="button" onClick={() => setImageNames([])} className="px-2 py-1 rounded bg-gray-100 dark:bg-gray-700 text-red-500">クリア</button>
+                                        )}
+                                    </div>
+                                </div>
+                                <div>
+                                    <label className="block text-[11px] font-bold text-gray-500 dark:text-gray-400 mb-1">ローカル画像フォルダのフルパス（JSON 内の `source: local` 用）</label>
+                                    <input
+                                        type="text"
+                                        value={cfg.inputDir}
+                                        onChange={e => setCfg(prev => ({ ...prev, inputDir: e.target.value }))}
+                                        placeholder="例: C:\path\to\images（空なら source: drive）"
+                                        className="w-full px-3 py-1.5 rounded border border-gray-300 dark:border-gray-600 bg-gray-50 dark:bg-gray-900 text-xs font-mono text-gray-800 dark:text-white"
+                                    />
+                                </div>
+                                <div
+                                    onDragOver={e => e.preventDefault()}
+                                    onDrop={e => { e.preventDefault(); handleImageFilesPicked(e.dataTransfer.files); }}
+                                    className="p-2.5 rounded-lg border-2 border-dashed border-gray-300 dark:border-gray-600 text-center text-[11px] text-gray-500 dark:text-gray-400"
+                                >
+                                    <label className="cursor-pointer block">
+                                        <input type="file" multiple accept="image/*" className="hidden" onChange={e => handleImageFilesPicked(e.target.files)} />
+                                        <i className="fas fa-plus mr-1 text-emerald-500"></i>画像ファイルをドロップ／複数選択してファイル名を取り込む
+                                    </label>
+                                </div>
+                                <div className="flex gap-1.5">
+                                    <input
+                                        type="text"
+                                        value={manualImageInput}
+                                        onChange={e => setManualImageInput(e.target.value)}
+                                        placeholder="ファイル名を手入力 (カンマ区切り可)"
+                                        className="flex-1 px-2.5 py-1.5 rounded border border-gray-300 dark:border-gray-600 bg-gray-50 dark:bg-gray-900 text-xs font-mono text-gray-800 dark:text-white"
+                                    />
+                                    <button type="button" onClick={addManualImages} className="px-3 py-1.5 rounded bg-gray-200 dark:bg-gray-700 text-xs font-bold hover:bg-gray-300 dark:hover:bg-gray-600">追加</button>
+                                </div>
+                                {imageNames.length > 0 && (
+                                    <div className="max-h-32 overflow-y-auto prompt-scroll flex flex-wrap gap-1.5 pt-1">
+                                        {imageNames.map(name => (
+                                            <span key={name} className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-gray-100 dark:bg-gray-800 border border-gray-200 dark:border-gray-700 text-[11px] font-mono text-gray-700 dark:text-gray-200">
+                                                {name}
+                                                <button type="button" onClick={() => setImageNames(prev => prev.filter(x => x !== name))} className="text-red-400 hover:text-red-600 ml-0.5">&times;</button>
+                                            </span>
+                                        ))}
+                                    </div>
+                                )}
+                            </section>
+                        </div>
+
+                        {/* Right: Parameters, Preview, Export & Commands */}
+                        <div className="lg:col-span-7 space-y-6">
+                            <section className="bg-white dark:bg-dark-card rounded-xl shadow-sm border border-gray-200 dark:border-dark-border p-4 space-y-3">
+                                <h2 className="text-sm font-bold text-gray-800 dark:text-white flex items-center gap-2">
+                                    <i className="fas fa-sliders-h text-amber-500"></i>
+                                    3. バッチ設定
+                                </h2>
+                                <div className="grid grid-cols-2 md:grid-cols-4 gap-2.5 text-xs">
+                                    <div>
+                                        <label className="block font-bold mb-1 text-gray-500">実行モデル</label>
+                                        <select value={cfg.modelName} onChange={e => setCfg(prev => ({ ...prev, modelName: e.target.value, assetKey: e.target.value === 'minimax_h3_ref2va_char' ? 'charprofile_sheet' : 'first_frame' }))} className="w-full px-2 py-1.5 rounded border border-gray-300 dark:border-gray-600 bg-gray-50 dark:bg-gray-900 text-gray-800 dark:text-white">
+                                            <option value="minimax_h3">minimax_h3 (I2V)</option>
+                                            <option value="minimax_h3_ref2va_char">minimax_h3_ref2va_char</option>
+                                        </select>
+                                    </div>
+                                    <div>
+                                        <label className="block font-bold mb-1 text-gray-500">入力キー</label>
+                                        <input type="text" value={cfg.assetKey} onChange={e => setCfg(prev => ({ ...prev, assetKey: e.target.value }))} className="w-full px-2 py-1.5 rounded border border-gray-300 dark:border-gray-600 bg-gray-50 dark:bg-gray-900 font-mono text-gray-800 dark:text-white" />
+                                    </div>
+                                    <div>
+                                        <label className="block font-bold mb-1 text-gray-500">repeats</label>
+                                        <input type="number" min="1" max="50" value={cfg.repeats} onChange={e => setCfg(prev => ({ ...prev, repeats: e.target.value }))} className="w-full px-2 py-1.5 rounded border border-gray-300 dark:border-gray-600 bg-gray-50 dark:bg-gray-900 text-gray-800 dark:text-white" />
+                                    </div>
+                                    <div>
+                                        <label className="block font-bold mb-1 text-gray-500">ループ順</label>
+                                        <select value={cfg.loopOrder} onChange={e => setCfg(prev => ({ ...prev, loopOrder: e.target.value }))} className="w-full px-2 py-1.5 rounded border border-gray-300 dark:border-gray-600 bg-gray-50 dark:bg-gray-900 text-gray-800 dark:text-white">
+                                            <option value="image-first">image-first</option>
+                                            <option value="prompt-first">prompt-first</option>
+                                        </select>
+                                    </div>
+                                    <div>
+                                        <label className="block font-bold mb-1 text-gray-500">スロット展開</label>
+                                        <select value={cfg.expandMode} onChange={e => setCfg(prev => ({ ...prev, expandMode: e.target.value }))} className="w-full px-2 py-1.5 rounded border border-gray-300 dark:border-gray-600 bg-gray-50 dark:bg-gray-900 text-gray-800 dark:text-white">
+                                            <option value="random">random</option>
+                                            <option value="cartesian">cartesian (直積)</option>
+                                            <option value="none">none</option>
+                                        </select>
+                                    </div>
+                                    <div>
+                                        <label className="block font-bold mb-1 text-gray-500">展開シード</label>
+                                        <input type="number" value={cfg.expandSeed} onChange={e => setCfg(prev => ({ ...prev, expandSeed: e.target.value }))} placeholder="任意" className="w-full px-2 py-1.5 rounded border border-gray-300 dark:border-gray-600 bg-gray-50 dark:bg-gray-900 text-gray-800 dark:text-white" />
+                                    </div>
+                                    <div>
+                                        <label className="block font-bold mb-1 text-gray-500">尺 (秒)</label>
+                                        <input type="number" min="4" max="15" value={cfg.durationSec} onChange={e => setCfg(prev => ({ ...prev, durationSec: e.target.value }))} className="w-full px-2 py-1.5 rounded border border-gray-300 dark:border-gray-600 bg-gray-50 dark:bg-gray-900 text-gray-800 dark:text-white" />
+                                    </div>
+                                    <div>
+                                        <label className="block font-bold mb-1 text-gray-500">上限秒数</label>
+                                        <input type="number" min="600" max="14400" step="600" value={cfg.maxBatchDurationSec} onChange={e => setCfg(prev => ({ ...prev, maxBatchDurationSec: e.target.value }))} className="w-full px-2 py-1.5 rounded border border-gray-300 dark:border-gray-600 bg-gray-50 dark:bg-gray-900 text-gray-800 dark:text-white" />
+                                    </div>
+                                </div>
+
+                                <div className="grid grid-cols-1 md:grid-cols-12 gap-2.5 text-xs items-end">
+                                    <div className="md:col-span-6">
+                                        <label className="block font-bold mb-1 text-gray-500">GPU プロファイル優先順（クリックで切替）</label>
+                                        <input type="text" value={cfg.vmProfiles} onChange={e => setCfg(prev => ({ ...prev, vmProfiles: e.target.value }))} className="w-full px-2.5 py-1.5 rounded border border-gray-300 dark:border-gray-600 bg-gray-50 dark:bg-gray-900 font-mono text-gray-800 dark:text-white mb-1.5" />
+                                        <div className="flex gap-1 flex-wrap">
+                                            {DEFAULT_VM_PROFILE_OPTIONS.map(p => {
+                                                const active = activeVmList.includes(p);
+                                                return (
+                                                    <button
+                                                        key={p}
+                                                        type="button"
+                                                        onClick={() => toggleVmProfile(p)}
+                                                        className={`px-2 py-0.5 rounded text-[10px] font-bold border transition ${active ? 'bg-indigo-600 text-white border-indigo-600' : 'bg-gray-100 dark:bg-gray-800 text-gray-600 dark:text-gray-300 border-gray-300 dark:border-gray-600'}`}
+                                                    >
+                                                        {active ? '✓ ' : '+ '}{p}
+                                                    </button>
+                                                );
+                                            })}
+                                        </div>
+                                    </div>
+                                    <div className="md:col-span-3">
+                                        <label className="block font-bold mb-1 text-gray-500">batch_id</label>
+                                        <input type="text" value={cfg.batchId} onChange={e => setCfg(prev => ({ ...prev, batchId: e.target.value }))} placeholder="自動採番" className="w-full px-2 py-1.5 rounded border border-gray-300 dark:border-gray-600 bg-gray-50 dark:bg-gray-900 font-mono text-gray-800 dark:text-white" />
+                                    </div>
+                                    <div className="md:col-span-3">
+                                        <label className="block font-bold mb-1 text-gray-500">最低CU</label>
+                                        <input type="number" step="0.5" min="0.5" value={cfg.minRequiredCu} onChange={e => setCfg(prev => ({ ...prev, minRequiredCu: e.target.value }))} className="w-full px-2 py-1.5 rounded border border-gray-300 dark:border-gray-600 bg-gray-50 dark:bg-gray-900 text-gray-800 dark:text-white" />
+                                    </div>
+                                </div>
+                            </section>
+
+                            <section className="bg-white dark:bg-dark-card rounded-xl shadow-sm border border-gray-200 dark:border-dark-border p-4 space-y-3">
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <h2 className="text-sm font-bold text-gray-800 dark:text-white flex items-center gap-2">
+                                        <i className="fas fa-table text-emerald-500"></i>
+                                        4. 展開ジョブプレビュー ({batchPreview.jobs.length} 件)
+                                    </h2>
+                                    <div className="flex items-center gap-2 text-xs">
+                                        <span className="px-2 py-0.5 rounded bg-gray-100 dark:bg-gray-800 font-mono text-gray-700 dark:text-gray-200">
+                                            目安: {Math.round(batchPreview.estimatedSec / 60)} 分 / {batchPreview.estimatedCu} CU
+                                        </span>
+                                        {cfg.expandMode === 'random' && (
+                                            <button type="button" onClick={() => setPreviewNonce(n => n + 1)} className="px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-700 text-white font-semibold">
+                                                <i className="fas fa-dice mr-1"></i>再抽選
+                                            </button>
+                                        )}
+                                    </div>
+                                </div>
+
+                                {batchPreview.expandError && (
+                                    <div className="p-2.5 rounded bg-red-50 dark:bg-red-900/30 border border-red-300 dark:border-red-700 text-xs text-red-700 dark:text-red-300">{batchPreview.expandError}</div>
+                                )}
+                                {batchPreview.exceedsLimit && (
+                                    <div className="p-2.5 rounded bg-amber-50 dark:bg-amber-900/30 border border-amber-300 dark:border-amber-700 text-xs text-amber-800 dark:text-amber-300">
+                                        <i className="fas fa-exclamation-triangle mr-1"></i>
+                                        推定時間（約 {Math.round(batchPreview.estimatedSec / 60)} 分）が上限 `max_batch_duration_sec`（{Math.round((Number(cfg.maxBatchDurationSec) || 7200) / 60)} 分）を超えています。上限を上げるか件数を減らしてください。
+                                    </div>
+                                )}
+                                {batchPreview.usingPlaceholderImage && batchPreview.jobs.length > 0 && (
+                                    <div className="text-[11px] text-gray-500 dark:text-gray-400">
+                                        ※ 画像未選択のため仮プレースホルダー `&lt;example.png&gt;` でプレビューしています。
+                                    </div>
+                                )}
+
+                                <div className="max-h-56 overflow-y-auto prompt-scroll border border-gray-200 dark:border-gray-700 rounded-lg">
+                                    <table className="w-full text-[11px] text-left">
+                                        <thead className="bg-gray-50 dark:bg-gray-800 sticky top-0 text-gray-500">
+                                            <tr>
+                                                <th className="p-2">#</th>
+                                                <th className="p-2">job_id</th>
+                                                <th className="p-2">画像</th>
+                                                <th className="p-2">プロンプト（先頭）</th>
+                                            </tr>
+                                        </thead>
+                                        <tbody className="divide-y divide-gray-100 dark:divide-gray-800">
+                                            {batchPreview.jobs.slice(0, 100).map((j, idx) => (
+                                                <tr key={j.job_id} className="hover:bg-gray-50 dark:hover:bg-gray-800/40">
+                                                    <td className="p-2 font-mono text-gray-400">{idx + 1}</td>
+                                                    <td className="p-2 font-mono text-indigo-600 dark:text-indigo-300 whitespace-nowrap">{j.job_id}</td>
+                                                    <td className="p-2 font-mono truncate max-w-[140px]">{j.image_name}</td>
+                                                    <td className="p-2 font-mono text-gray-600 dark:text-gray-300 truncate max-w-[260px]" title={j.prompt}>{j.prompt}</td>
+                                                </tr>
+                                            ))}
+                                            {batchPreview.jobs.length === 0 && (
+                                                <tr><td colSpan={4} className="p-6 text-center text-gray-400">ジョブがありません</td></tr>
+                                            )}
+                                        </tbody>
+                                    </table>
+                                </div>
+
+                                <div className="flex flex-wrap gap-2 pt-1">
+                                    <button
+                                        type="button"
+                                        onClick={handleDownloadBatchJson}
+                                        disabled={batchPreview.jobs.length === 0}
+                                        className="px-4 py-2 rounded-lg text-xs font-bold bg-indigo-600 hover:bg-indigo-700 text-white shadow disabled:opacity-40 flex items-center gap-1.5"
+                                    >
+                                        <i className="fas fa-file-code"></i>バッチ JSON ダウンロード (`run_batch.py` 用)
+                                    </button>
+                                    {isConnected && (
+                                        <button
+                                            type="button"
+                                            onClick={handleExportSelectedTxt}
+                                            disabled={selectedPrompts.length === 0}
+                                            className="px-4 py-2 rounded-lg text-xs font-bold bg-emerald-600 hover:bg-emerald-700 text-white shadow disabled:opacity-40 flex items-center gap-1.5"
+                                        >
+                                            <i className="fas fa-file-alt"></i>選択プロンプトを data/prompts/ へ書出
+                                        </button>
+                                    )}
+                                </div>
+                            </section>
+
+                            <section className="bg-white dark:bg-dark-card rounded-xl shadow-sm border border-gray-200 dark:border-dark-border p-4 space-y-3">
+                                <h2 className="text-sm font-bold text-gray-800 dark:text-white flex items-center gap-2">
+                                    <i className="fas fa-terminal text-sky-500"></i>
+                                    5. 実行コマンド（PowerShell コピー用）
+                                </h2>
+                                <div className="grid grid-cols-1 md:grid-cols-2 gap-2 text-xs">
+                                    <div>
+                                        <label className="block font-bold mb-1 text-gray-500">`colab-cli-comfyui-runner` パス</label>
+                                        <input type="text" value={cfg.runnerRepoPath} onChange={e => setCfg(prev => ({ ...prev, runnerRepoPath: e.target.value }))} className="w-full px-2.5 py-1.5 rounded border border-gray-300 dark:border-gray-600 bg-gray-50 dark:bg-gray-900 font-mono text-gray-800 dark:text-white" />
+                                    </div>
+                                    <div>
+                                        <label className="block font-bold mb-1 text-gray-500">`prompts/` フォルダパス（`run_i2v_dir.py` 用）</label>
+                                        <input type="text" value={cfg.promptsDirPath} onChange={e => setCfg(prev => ({ ...prev, promptsDirPath: e.target.value }))} placeholder="例: C:\path\to\video_prompt_saver\data\prompts" className="w-full px-2.5 py-1.5 rounded border border-gray-300 dark:border-gray-600 bg-gray-50 dark:bg-gray-900 font-mono text-gray-800 dark:text-white" />
+                                    </div>
+                                </div>
+                                <div className="space-y-2">
+                                    <div>
+                                        <div className="flex justify-between items-center text-[11px] font-bold text-gray-500 mb-1">
+                                            <span>A. ダウンロードしたバッチ JSON を実行（`run_batch.py`）</span>
+                                            <button type="button" onClick={async () => { if (await copyToClipboard(runBatchCommand)) onNotify('コマンドをコピーしました'); }} className="text-emerald-600 hover:underline">
+                                                <i className="fas fa-copy mr-1"></i>コピー
+                                            </button>
+                                        </div>
+                                        <pre className="p-2.5 rounded bg-gray-900 text-emerald-300 text-[11px] font-mono whitespace-pre-wrap break-all">{runBatchCommand}</pre>
+                                    </div>
+                                    <div>
+                                        <div className="flex justify-between items-center text-[11px] font-bold text-gray-500 mb-1">
+                                            <span>B. フォルダ自動取得＋多重ループで実行（`run_i2v_dir.py`）</span>
+                                            <button type="button" onClick={async () => { if (await copyToClipboard(runDirCommand)) onNotify('コマンドをコピーしました'); }} className="text-emerald-600 hover:underline">
+                                                <i className="fas fa-copy mr-1"></i>コピー
+                                            </button>
+                                        </div>
+                                        <pre className="p-2.5 rounded bg-gray-900 text-sky-300 text-[11px] font-mono whitespace-pre-wrap break-all">{runDirCommand}</pre>
+                                    </div>
+                                </div>
+                                <p className="text-[11px] text-gray-400">
+                                    ※ 単一 HTML のブラウザ制約上、Colab 認証（`colab drivemount` の Enter 待ち）を含む OS コマンドはブラウザから直接起動できません。上記コマンドを PowerShell に貼って実行してください。
+                                </p>
+                            </section>
+                        </div>
+                    </div>
+                </div>
+            );
+        };
+
         // --- 12. Main App ---
         const App = () => {
+            const [activeTab, setActiveTab] = React.useState('manage');
             const [isDark, setIsDark] = React.useState(() => {
                 const saved = localStorage.getItem(THEME_KEY);
                 return saved ? saved === 'dark' : true;
@@ -1941,6 +2603,8 @@
             return (
                 <div className="max-w-7xl mx-auto px-4 py-6">
                     <Header
+                        activeTab={activeTab}
+                        onTabChange={setActiveTab}
                         isConnected={!!rootHandle}
                         onConnect={handleConnect}
                         onReconnect={handleReconnect}
@@ -1960,35 +2624,46 @@
                         totalCount={filteredItems.length}
                     />
 
-                    <PromptForm
-                        onSave={handleSave}
-                        isSaving={isSaving}
-                        onNotify={notify}
-                        isConnected={!!rootHandle}
-                    />
-
-                    {filteredItems.length === 0 ? (
-                        <div className="text-center py-16 bg-white dark:bg-dark-card rounded-xl border border-dashed border-gray-300 dark:border-gray-700 text-gray-400">
-                            <i className="fas fa-film text-4xl mb-3 opacity-40"></i>
-                            <p className="text-sm font-semibold">まだ登録されたプロンプトがありません</p>
-                            <p className="text-xs mt-1">上の「テンプレート適用」からすぐに作成できます</p>
-                        </div>
+                    {activeTab === 'batch' ? (
+                        <BatchView
+                            items={items}
+                            isConnected={!!rootHandle}
+                            promptsDirHandle={promptsDirHandle}
+                            onNotify={notify}
+                        />
                     ) : (
-                        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-                            {filteredItems.map(item => (
-                                <PromptCard
-                                    key={item.id}
-                                    item={item}
-                                    mediaUrl={mediaUrls[item.id]}
-                                    onOpenModal={setActiveItem}
-                                    onCopy={async (txt) => { if (await copyToClipboard(txt)) notify('コピーしました'); }}
-                                    onDuplicate={handleDuplicate}
-                                    onDelete={handleDelete}
-                                    onDownloadTxt={handleDownloadTxt}
-                                    onNotify={notify}
-                                />
-                            ))}
-                        </div>
+                        <>
+                            <PromptForm
+                                onSave={handleSave}
+                                isSaving={isSaving}
+                                onNotify={notify}
+                                isConnected={!!rootHandle}
+                            />
+
+                            {filteredItems.length === 0 ? (
+                                <div className="text-center py-16 bg-white dark:bg-dark-card rounded-xl border border-dashed border-gray-300 dark:border-gray-700 text-gray-400">
+                                    <i className="fas fa-film text-4xl mb-3 opacity-40"></i>
+                                    <p className="text-sm font-semibold">まだ登録されたプロンプトがありません</p>
+                                    <p className="text-xs mt-1">上の「テンプレート適用」からすぐに作成できます</p>
+                                </div>
+                            ) : (
+                                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+                                    {filteredItems.map(item => (
+                                        <PromptCard
+                                            key={item.id}
+                                            item={item}
+                                            mediaUrl={mediaUrls[item.id]}
+                                            onOpenModal={setActiveItem}
+                                            onCopy={async (txt) => { if (await copyToClipboard(txt)) notify('コピーしました'); }}
+                                            onDuplicate={handleDuplicate}
+                                            onDelete={handleDelete}
+                                            onDownloadTxt={handleDownloadTxt}
+                                            onNotify={notify}
+                                        />
+                                    ))}
+                                </div>
+                            )}
+                        </>
                     )}
 
                     {activeItem && (
