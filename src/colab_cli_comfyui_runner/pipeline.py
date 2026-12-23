@@ -4,12 +4,15 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 import logging
+import os
 from pathlib import Path
 import signal
 import threading
 import time
 from typing import Any, Literal
 import uuid
+
+import httpx
 
 from colab_cli_comfyui_runner.colab_cli import (
     ColabCliRunner,
@@ -44,6 +47,7 @@ from colab_cli_comfyui_runner.models import (
     CuUsageRecord,
     EnvDeliveryPayloadDto,
     ExecutionLock,
+    HfAssetSpec,
     JobExecutionRecord,
     JobResultDto,
     JobSubmitDto,
@@ -72,11 +76,59 @@ def _resolve_input_local_path(raw_path: str, base_dir: Path) -> Path:
     return candidate if candidate.is_absolute() else (base_dir / candidate)
 
 
+def verify_hf_assets_accessible(
+    hf_assets: Sequence[HfAssetSpec],
+    *,
+    timeout_sec: float = 15.0,
+    hf_token: str | None = None,
+    http_client: httpx.Client | None = None,
+) -> None:
+    """VM 起動前に全 HF モデル URL へ HEAD（405 時は Range GET）で疎通・サイズ検証を行う。"""
+    token = hf_token if hf_token is not None else os.environ.get("HF_TOKEN")
+    headers: dict[str, str] = {}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+
+    owns_client = http_client is None
+    client = http_client or httpx.Client(follow_redirects=True, timeout=timeout_sec)
+    try:
+        for asset in hf_assets:
+            try:
+                resp = client.head(asset.url, headers=headers)
+                if resp.status_code == 405:
+                    range_headers = {**headers, "Range": "bytes=0-0"}
+                    resp = client.get(asset.url, headers=range_headers)
+            except httpx.HTTPError as exc:
+                raise JobValidationError(f"HF モデルURLへの接続確認に失敗しました ({asset.path}): {exc}") from exc
+
+            if resp.status_code not in (200, 206):
+                raise JobValidationError(
+                    f"HF モデルURLが利用不可です ({asset.path}): HTTP {resp.status_code} ({asset.url})"
+                )
+
+            raw_total = resp.headers.get("Content-Length")
+            if resp.status_code == 206:
+                content_range = resp.headers.get("Content-Range", "")
+                if "/" in content_range:
+                    tail = content_range.rsplit("/", 1)[1].strip()
+                    raw_total = tail if tail.isdigit() else None
+            if raw_total and raw_total.isdigit() and asset.min_bytes > 0:
+                size = int(raw_total)
+                if size < asset.min_bytes:
+                    raise JobValidationError(
+                        f"HF モデルサイズが最小要件未満です ({asset.path}): {size} < {asset.min_bytes}"
+                    )
+    finally:
+        if owns_client:
+            client.close()
+
+
 def preflight_and_acquire_lock(
     request: BatchRunRequestDto,
     *,
     colab: ColabCliRunner,
     lock_manager: LockManager,
+    hf_verifier: Callable[[Sequence[HfAssetSpec]], None] = verify_hf_assets_accessible,
 ) -> PreflightResultDto:
     """`F-001`: バッチ定義・マニフェスト・ローカル素材を検証し、ロックとCU確認を行う。
 
@@ -107,10 +159,14 @@ def preflight_and_acquire_lock(
     manifest_path = model_dir / "model_manifest.json"
     manifest = ModelManifest.from_dict(read_json_file(manifest_path), expected_model_name=model_name)
 
-    if request.storage_mode == "hf" and not manifest.hf_assets:
-        raise JobValidationError(
-            f"storage_mode=hf には model_manifest.json の 'hf_assets' 定義が必要です: {manifest_path}"
-        )
+    if request.storage_mode == "hf":
+        if not manifest.hf_assets:
+            raise JobValidationError(
+                f"storage_mode=hf には model_manifest.json の 'hf_assets' 定義が必要です: {manifest_path}"
+            )
+        logger.info("HF モデルURLの事前接続検証を実行します (%d 件)...", len(manifest.hf_assets))
+        hf_verifier(manifest.hf_assets)
+        logger.info("HF モデルURLの事前接続検証 OK。")
 
     template_path = model_dir / manifest.workflow_template_path
     workflow_template = read_json_file(template_path)

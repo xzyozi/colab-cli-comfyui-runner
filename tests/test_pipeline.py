@@ -363,14 +363,64 @@ def test_provision_skip_drivemount_and_retry_forever(sample_workspace: Path) -> 
 
 
 def test_real_minimax_h3_manifest_has_hf_assets() -> None:
-    """実運用の minimax_h3/model_manifest.json が 5 件の HTTPS hf_assets を定義していること。"""
+    """実運用の minimax_h3 / minimax_h3_ref2va_char マニフェストが 5 件の HTTPS hf_assets を定義していること。"""
     from colab_cli_comfyui_runner.dao import read_json_file
     from colab_cli_comfyui_runner.models import ModelManifest
 
     repo_root = Path(__file__).resolve().parent.parent
-    manifest = ModelManifest.from_dict(
-        read_json_file(repo_root / "workflows" / "minimax_h3" / "model_manifest.json"),
-        expected_model_name="minimax_h3",
+    for model_name in ("minimax_h3", "minimax_h3_ref2va_char"):
+        manifest = ModelManifest.from_dict(
+            read_json_file(repo_root / "workflows" / model_name / "model_manifest.json"),
+            expected_model_name=model_name,
+        )
+        assert len(manifest.hf_assets) == 5
+        assert all(
+            a.url.startswith("https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/") for a in manifest.hf_assets
+        )
+
+
+def test_verify_hf_assets_accessible() -> None:
+    """verify_hf_assets_accessible の 200 OK / 405→206 / 404 / サイズ不足拒否を検証する。"""
+    import httpx
+
+    from colab_cli_comfyui_runner.errors import JobValidationError
+    from colab_cli_comfyui_runner.models import HfAssetSpec
+    from colab_cli_comfyui_runner.pipeline import verify_hf_assets_accessible
+
+    asset = HfAssetSpec(
+        path="models/a.safetensors",
+        url="https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/a.safetensors",
+        min_bytes=100,
     )
-    assert len(manifest.hf_assets) == 5
-    assert all(a.url.startswith("https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/") for a in manifest.hf_assets)
+
+    def _ok_head(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, headers={"Content-Length": "200"})
+
+    with httpx.Client(transport=httpx.MockTransport(_ok_head)) as client:
+        verify_hf_assets_accessible([asset], http_client=client)
+
+    def _405_then_206(req: httpx.Request) -> httpx.Response:
+        if req.method == "HEAD":
+            return httpx.Response(405)
+        return httpx.Response(206, headers={"Content-Range": "bytes 0-0/200"})
+
+    with httpx.Client(transport=httpx.MockTransport(_405_then_206)) as client:
+        verify_hf_assets_accessible([asset], http_client=client)
+
+    def _not_found(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(404)
+
+    with (
+        httpx.Client(transport=httpx.MockTransport(_not_found)) as client,
+        pytest.raises(JobValidationError, match="HTTP 404"),
+    ):
+        verify_hf_assets_accessible([asset], http_client=client)
+
+    def _too_small(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, headers={"Content-Length": "50"})
+
+    with (
+        httpx.Client(transport=httpx.MockTransport(_too_small)) as client,
+        pytest.raises(JobValidationError, match="最小要件未満"),
+    ):
+        verify_hf_assets_accessible([asset], http_client=client)
