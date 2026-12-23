@@ -46,10 +46,26 @@ class VideoPromptSaverServerTest(unittest.TestCase):
 
             script = server.build_launch_ps1(runner, batch_path, vm_profiles="A100,G4,L4")
             self.assertIn("--vm-profiles $VmProfiles", script)
+            self.assertIn("--storage-mode $StorageMode", script)
             self.assertIn("tmp_script/ok_01.json", script)
+
+            hf_script = server.build_launch_ps1(
+                runner,
+                batch_path,
+                vm_profiles="L4,A100",
+                storage_mode="hf",
+                retry_forever=True,
+                vm_retry_interval_sec=180,
+                output_dir=str(runner / "out"),
+            )
+            self.assertIn("'hf'", hf_script)
+            self.assertIn("--retry-forever --vm-retry-interval-sec 180", hf_script)
+            self.assertIn("--output-dir $OutputDir", hf_script)
 
             with self.assertRaises(ValueError):
                 server.build_launch_ps1(runner, batch_path, vm_profiles="A100; Remove-Item x")
+            with self.assertRaises(ValueError):
+                server.build_launch_ps1(runner, batch_path, storage_mode="invalid")
 
     def test_list_execution_logs(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

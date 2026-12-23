@@ -1785,7 +1785,11 @@
                         height: saved.height || 1344,
                         maxBatchDurationSec: saved.maxBatchDurationSec || 7200,
                         minRequiredCu: saved.minRequiredCu || 5.0,
-                        vmProfiles: saved.vmProfiles || 'A100,G4,A100:hm'
+                        vmProfiles: saved.vmProfiles || 'A100,G4,A100:hm',
+                        storageMode: saved.storageMode || 'drive',
+                        retryForever: Boolean(saved.retryForever),
+                        vmRetryIntervalSec: saved.vmRetryIntervalSec || 300,
+                        outputDir: saved.outputDir || ''
                     };
                 } catch (_) {
                     return {
@@ -1804,7 +1808,11 @@
                         height: 1344,
                         maxBatchDurationSec: 7200,
                         minRequiredCu: 5.0,
-                        vmProfiles: 'A100,G4,A100:hm'
+                        vmProfiles: 'A100,G4,A100:hm',
+                        storageMode: 'drive',
+                        retryForever: false,
+                        vmRetryIntervalSec: 300,
+                        outputDir: ''
                     };
                 }
             });
@@ -2131,8 +2139,11 @@
             const runBatchCommand = React.useMemo(() => {
                 const repo = cfg.runnerRepoPath.trim() || 'C:\\path\\to\\colab-cli-comfyui-runner';
                 const vmArg = cfg.vmProfiles.trim() ? ` --vm-profiles ${cfg.vmProfiles.trim()}` : '';
+                const modeArg = ` --storage-mode ${cfg.storageMode || 'drive'}`;
+                const retryArg = cfg.retryForever ? ` --retry-forever --vm-retry-interval-sec ${Number(cfg.vmRetryIntervalSec) || 300}` : '';
+                const outArg = (cfg.storageMode === 'hf' && (cfg.outputDir || '').trim()) ? ` --output-dir "${cfg.outputDir.trim()}"` : '';
                 const bName = `${(cfg.batchId || 'vps_batch').trim()}.json`;
-                return `uv --directory "${repo}" run --no-sync python scripts/run_batch.py --batch "<保存先>${bName.startsWith('\\') ? '' : '\\'}${bName}"${vmArg}`;
+                return `uv --directory "${repo}" run --no-sync python scripts/run_batch.py --batch "<保存先>${bName.startsWith('\\') ? '' : '\\'}${bName}"${vmArg}${modeArg}${retryArg}${outArg}`;
             }, [cfg]);
 
             const runDirCommand = React.useMemo(() => {
@@ -2170,6 +2181,10 @@
                         body: JSON.stringify({
                             runner_dir: cfg.runnerRepoPath.trim(),
                             vm_profiles: cfg.vmProfiles.trim(),
+                            storage_mode: cfg.storageMode || 'drive',
+                            retry_forever: Boolean(cfg.retryForever),
+                            vm_retry_interval_sec: Number(cfg.vmRetryIntervalSec) || 300,
+                            output_dir: (cfg.outputDir || '').trim(),
                             batch: makeBatchJsonObject()
                         })
                     });
@@ -2235,6 +2250,10 @@
                         body: JSON.stringify({
                             runner_dir: cfg.runnerRepoPath.trim(),
                             vm_profiles: cfg.vmProfiles.trim(),
+                            storage_mode: cfg.storageMode || 'drive',
+                            retry_forever: Boolean(cfg.retryForever),
+                            vm_retry_interval_sec: Number(cfg.vmRetryIntervalSec) || 300,
+                            output_dir: (cfg.outputDir || '').trim(),
                             batch: makeBatchJsonObject()
                         })
                     });
@@ -2555,6 +2574,45 @@
                                         <label className="block font-bold mb-1 text-gray-500">最低CU</label>
                                         <input type="number" step="0.5" min="0.5" value={cfg.minRequiredCu} onChange={e => setCfg(prev => ({ ...prev, minRequiredCu: e.target.value }))} className="w-full px-2 py-1.5 rounded border border-gray-300 dark:border-gray-600 bg-gray-50 dark:bg-gray-900 text-gray-800 dark:text-white" />
                                     </div>
+                                </div>
+
+                                <div className="pt-2 border-t border-gray-200 dark:border-gray-700 grid grid-cols-1 md:grid-cols-12 gap-2.5 text-xs items-center">
+                                    <div className="md:col-span-5">
+                                        <label className="block font-bold mb-1 text-gray-500">モデル / 出力モード</label>
+                                        <div className="flex gap-1.5">
+                                            <button
+                                                type="button"
+                                                onClick={() => setCfg(prev => ({ ...prev, storageMode: 'hf' }))}
+                                                className={`flex-1 px-2 py-1.5 rounded font-bold border transition ${cfg.storageMode === 'hf' ? 'bg-emerald-600 text-white border-emerald-600' : 'bg-gray-100 dark:bg-gray-800 text-gray-600 dark:text-gray-300 border-gray-300 dark:border-gray-600'}`}
+                                            >
+                                                <i className="fas fa-bolt mr-1"></i>HF 直DL (認証なし)
+                                            </button>
+                                            <button
+                                                type="button"
+                                                onClick={() => setCfg(prev => ({ ...prev, storageMode: 'drive' }))}
+                                                className={`flex-1 px-2 py-1.5 rounded font-bold border transition ${cfg.storageMode !== 'hf' ? 'bg-sky-600 text-white border-sky-600' : 'bg-gray-100 dark:bg-gray-800 text-gray-600 dark:text-gray-300 border-gray-300 dark:border-gray-600'}`}
+                                            >
+                                                <i className="fab fa-google-drive mr-1"></i>Drive マウント
+                                            </button>
+                                        </div>
+                                    </div>
+                                    <div className="md:col-span-4">
+                                        <label className="block font-bold mb-1 text-gray-500">GPU 503 無限リトライ</label>
+                                        <label className="flex items-center gap-2 px-2.5 py-1.5 rounded border border-gray-300 dark:border-gray-600 bg-gray-50 dark:bg-gray-900 cursor-pointer select-none">
+                                            <input type="checkbox" checked={Boolean(cfg.retryForever)} onChange={e => setCfg(prev => ({ ...prev, retryForever: e.target.checked }))} />
+                                            <span className="font-semibold text-gray-800 dark:text-white">確保できるまで待機再試行</span>
+                                        </label>
+                                    </div>
+                                    <div className="md:col-span-3">
+                                        <label className="block font-bold mb-1 text-gray-500">再試行間隔 (秒)</label>
+                                        <input type="number" min="10" max="3600" step="30" disabled={!cfg.retryForever} value={cfg.vmRetryIntervalSec} onChange={e => setCfg(prev => ({ ...prev, vmRetryIntervalSec: e.target.value }))} className="w-full px-2 py-1.5 rounded border border-gray-300 dark:border-gray-600 bg-gray-50 dark:bg-gray-900 text-gray-800 dark:text-white disabled:opacity-40" />
+                                    </div>
+                                    {cfg.storageMode === 'hf' && (
+                                        <div className="md:col-span-12">
+                                            <label className="block font-bold mb-1 text-gray-500">出力動画の保存先フォルダ（任意・空なら runner の <code>outputs/&lt;batch_id&gt;/</code>）</label>
+                                            <input type="text" value={cfg.outputDir || ''} onChange={e => setCfg(prev => ({ ...prev, outputDir: e.target.value }))} placeholder="空欄で既定フォルダへ自動回収" className="w-full px-2.5 py-1.5 rounded border border-gray-300 dark:border-gray-600 bg-gray-50 dark:bg-gray-900 font-mono text-gray-800 dark:text-white" />
+                                        </div>
+                                    )}
                                 </div>
                             </section>
 

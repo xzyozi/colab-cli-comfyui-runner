@@ -121,29 +121,56 @@ def _ps_quote(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
 
 
-def build_launch_ps1(runner_dir: Path, batch_path: Path, *, vm_profiles: str = "") -> str:
+def build_launch_ps1(
+    runner_dir: Path,
+    batch_path: Path,
+    *,
+    vm_profiles: str = "",
+    storage_mode: str = "drive",
+    retry_forever: bool = False,
+    vm_retry_interval_sec: int = 300,
+    output_dir: str = "",
+) -> str:
     """対話型 PowerShell ウィンドウで `scripts/run_batch.py` を起動するスクリプト本文を生成する。"""
     cleaned_vm = vm_profiles.strip()
     if cleaned_vm and not _VM_PROFILES_RE.match(cleaned_vm):
         raise ValueError(f"vm_profiles に許可されていない文字が含まれています: {cleaned_vm!r}")
+    cleaned_mode = (storage_mode or "drive").strip().lower()
+    if cleaned_mode not in {"drive", "hf"}:
+        raise ValueError(f"storage_mode は 'drive' または 'hf' を指定してください: {storage_mode!r}")
+    if retry_forever and (isinstance(vm_retry_interval_sec, bool) or int(vm_retry_interval_sec) < 10):
+        raise ValueError("vm_retry_interval_sec は 10 秒以上で指定してください。")
+    cleaned_out = output_dir.strip()
+
     rel_batch = batch_path.resolve().relative_to(runner_dir.resolve()).as_posix()
     lines = [
         "$ErrorActionPreference = 'Continue'",
         f"$RepoRoot = {_ps_quote(str(runner_dir.resolve()))}",
         f"$BatchPath = {_ps_quote(rel_batch)}",
+        f"$StorageMode = {_ps_quote(cleaned_mode)}",
         "Write-Host '=== Video Prompt Manager: Colab Batch Launch ===' -ForegroundColor Cyan",
         'Write-Host "Repo : $RepoRoot"',
         'Write-Host "Batch: $BatchPath"',
+        'Write-Host "Mode : $StorageMode"',
+    ]
+    cmd_parts = [
+        "uv --directory $RepoRoot run --no-sync python scripts/run_batch.py",
+        "--batch $BatchPath",
+        "--storage-mode $StorageMode",
     ]
     if cleaned_vm:
         lines.append(f"$VmProfiles = {_ps_quote(cleaned_vm)}")
         lines.append('Write-Host "GPUs : $VmProfiles"')
-        lines.append(
-            "uv --directory $RepoRoot run --no-sync python scripts/run_batch.py "
-            "--batch $BatchPath --vm-profiles $VmProfiles"
-        )
-    else:
-        lines.append("uv --directory $RepoRoot run --no-sync python scripts/run_batch.py --batch $BatchPath")
+        cmd_parts.append("--vm-profiles $VmProfiles")
+    if retry_forever:
+        interval = int(vm_retry_interval_sec)
+        lines.append(f'Write-Host "Retry: infinite (interval {interval}s, Ctrl+C to stop)"')
+        cmd_parts.append(f"--retry-forever --vm-retry-interval-sec {interval}")
+    if cleaned_mode == "hf" and cleaned_out:
+        lines.append(f"$OutputDir = {_ps_quote(cleaned_out)}")
+        lines.append('Write-Host "Out  : $OutputDir"')
+        cmd_parts.append("--output-dir $OutputDir")
+    lines.append(" ".join(cmd_parts))
     lines.append("Write-Host ''")
     lines.append("Write-Host '=== 終了しました。何かキーを押すとウィンドウを閉じます ===' -ForegroundColor Yellow")
     lines.append("$null = $Host.UI.RawUI.ReadKey('NoEcho,IncludeKeyDown')")
@@ -630,6 +657,9 @@ class LocalServerHandler(BaseHTTPRequestHandler):
             ]
             if vm_profiles:
                 cmd.extend(["--vm-profiles", vm_profiles])
+            storage_mode = str(body.get("storage_mode") or "drive").strip().lower()
+            if storage_mode in {"drive", "hf"}:
+                cmd.extend(["--storage-mode", storage_mode])
             try:
                 proc = subprocess.run(
                     cmd,
@@ -688,7 +718,20 @@ class LocalServerHandler(BaseHTTPRequestHandler):
             try:
                 batch_id, batch_path = save_batch_json(runner_dir, body.get("batch"))
                 vm_profiles = str(body.get("vm_profiles") or "").strip()
-                ps1_content = build_launch_ps1(runner_dir, batch_path, vm_profiles=vm_profiles)
+                storage_mode = str(body.get("storage_mode") or "drive").strip().lower()
+                retry_forever = bool(body.get("retry_forever", False))
+                raw_interval = body.get("vm_retry_interval_sec", 300)
+                vm_retry_interval_sec = int(raw_interval) if raw_interval not in (None, "") else 300
+                output_dir = str(body.get("output_dir") or "").strip()
+                ps1_content = build_launch_ps1(
+                    runner_dir,
+                    batch_path,
+                    vm_profiles=vm_profiles,
+                    storage_mode=storage_mode,
+                    retry_forever=retry_forever,
+                    vm_retry_interval_sec=vm_retry_interval_sec,
+                    output_dir=output_dir,
+                )
             except ValueError as exc:
                 self._send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
                 return
