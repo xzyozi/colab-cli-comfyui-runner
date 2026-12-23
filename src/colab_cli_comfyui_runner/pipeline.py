@@ -164,6 +164,13 @@ def preflight_and_acquire_lock(
             raise JobValidationError(
                 f"storage_mode=hf には model_manifest.json の 'hf_assets' 定義が必要です: {manifest_path}"
             )
+        if request.output_download_dir is not None:
+            try:
+                request.output_download_dir.mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                raise JobValidationError(
+                    f"出力動画の保存先フォルダを作成できません: {request.output_download_dir} ({exc})"
+                ) from exc
         logger.info("HF モデルURLの事前接続検証を実行します (%d 件)...", len(manifest.hf_assets))
         hf_verifier(manifest.hf_assets)
         logger.info("HF モデルURLの事前接続検証 OK。")
@@ -847,7 +854,8 @@ def run_batch_pipeline(
                 if tunnel_handle is not None:
                     tunnel_handle.close()
                     tunnel_handle = None
-                out_dir = request.output_download_dir or (request.base_dir / "outputs" / batch_spec.batch_id)
+                default_out_dir = request.base_dir / "outputs" / batch_spec.batch_id
+                out_dir = request.output_download_dir or default_out_dir
                 logger.info("HFモード: VM停止前に出力動画を回収します -> %s", out_dir)
                 try:
                     saved_files = downloader(
@@ -856,6 +864,24 @@ def run_batch_pipeline(
                         local_output_dir=out_dir,
                     )
                     logger.info("出力動画の回収完了: %d ファイル -> %s", saved_files, out_dir)
+                except OSError as dl_os_exc:
+                    if out_dir != default_out_dir:
+                        logger.warning(
+                            "指定出力先 (%s) への保存に失敗したため既定フォルダ (%s) へ退避回収します: %s",
+                            out_dir,
+                            default_out_dir,
+                            dl_os_exc,
+                        )
+                        saved_files = downloader(
+                            session_name,
+                            preflight.ssh_key_path,
+                            local_output_dir=default_out_dir,
+                        )
+                        logger.info("退避回収完了: %d ファイル -> %s", saved_files, default_out_dir)
+                    else:
+                        had_error = True
+                        last_error_code = "ERR-UNEXPECTED"
+                        logger.error("出力動画の回収に失敗しました: %s", dl_os_exc)
                 except CcrBaseError as dl_exc:
                     had_error = True
                     last_error_code = dl_exc.error_code

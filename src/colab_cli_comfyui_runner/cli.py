@@ -96,11 +96,18 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--output-dir",
-        type=Path,
+        type=str,
         default=None,
         help="hf モード時の出力動画ダウンロード先フォルダ (既定: outputs/<batch_id>)",
     )
     return parser
+
+
+def _normalize_optional_path(raw: str | None) -> Path | None:
+    if not raw:
+        return None
+    cleaned = raw.strip().strip('"').strip("'").strip()
+    return Path(cleaned).expanduser().resolve() if cleaned else None
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -128,7 +135,7 @@ def main(argv: list[str] | None = None) -> int:
             storage_mode=args.storage_mode,
             retry_forever=args.retry_forever,
             vm_retry_interval_sec=args.vm_retry_interval_sec,
-            output_download_dir=args.output_dir.resolve() if args.output_dir else None,
+            output_download_dir=_normalize_optional_path(args.output_dir),
         )
         summary = run_batch_pipeline(request)
     except CcrBaseError as exc:
