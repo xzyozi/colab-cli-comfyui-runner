@@ -123,8 +123,13 @@ def _ssh_429_retry_delay(attempt: int) -> float:
     return _SSH_429_RETRY_DELAYS_SEC[idx]
 
 
-def _build_setup_tar_bytes(files: Sequence[Path], required_drive_assets: Sequence[str]) -> bytes:
-    """配送ファイル群と `required_assets.txt` を LF 改行の in-memory tar バイト列へまとめる。"""
+def _build_setup_tar_bytes(
+    files: Sequence[Path],
+    required_drive_assets: Sequence[str],
+    *,
+    hf_assets: Sequence[tuple[str, str, int]] = (),
+) -> bytes:
+    """配送ファイル群と `required_assets.txt`（および任意で `hf_assets.tsv`）を LF 改行 tar へまとめる。"""
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w") as tf:
         for file_path in files:
@@ -140,6 +145,13 @@ def _build_setup_tar_bytes(files: Sequence[Path], required_drive_assets: Sequenc
         assets_info.size = len(assets_bytes)
         assets_info.mode = 0o644
         tf.addfile(assets_info, io.BytesIO(assets_bytes))
+        if hf_assets:
+            hf_lines = [f"{path}\t{url}\t{min_bytes}" for path, url, min_bytes in hf_assets]
+            hf_bytes = ("\n".join(hf_lines) + "\n").encode("utf-8")
+            hf_info = tarfile.TarInfo(name="hf_assets.tsv")
+            hf_info.size = len(hf_bytes)
+            hf_info.mode = 0o644
+            tf.addfile(hf_info, io.BytesIO(hf_bytes))
     return buf.getvalue()
 
 
@@ -1006,8 +1018,10 @@ class OpenSshTransport:
         model_name: str,
         drive_root: str,
         required_drive_assets: Sequence[str],
+        storage_mode: str = "drive",
+        hf_assets: Sequence[tuple[str, str, int]] = (),
         remote_dir: str = "/tmp/ccr_setup",
-        timeout_sec: int = 600,
+        timeout_sec: int | None = None,
     ) -> None:
         """ファイル配送 (`tar`) と `setup.sh` 実行を単一の SSH セッションへ統合して行う。
 
@@ -1021,17 +1035,22 @@ class OpenSshTransport:
             model_name: モデル名。
             drive_root: Driveルートフォルダ名。
             required_drive_assets: 必須モデル相対パス一覧。
+            storage_mode: `"drive"` または `"hf"`。
+            hf_assets: `storage_mode="hf"` 時の `(rel_path, url, min_bytes)` 一覧。
             remote_dir: VM側一時配置ディレクトリ。
-            timeout_sec: 実行タイムアウト（秒）。
+            timeout_sec: 実行タイムアウト（秒）。省略時は `hf` で 1800、`drive` で 600。
 
         Raises:
             SetupDriveMissingError: Drive上の必須モデルが不在（終了コード 2）の場合。
             SetupComfyError: その他セットアップ失敗・タイムアウトの場合。
         """
-        tar_payload = _build_setup_tar_bytes(files, required_drive_assets)
+        effective_timeout = timeout_sec if timeout_sec is not None else (1800 if storage_mode == "hf" else 600)
+        tar_payload = _build_setup_tar_bytes(files, required_drive_assets, hf_assets=hf_assets)
         q_dir = shlex.quote(remote_dir)
         q_model = shlex.quote(model_name)
         q_drive = shlex.quote(drive_root)
+        q_mode = shlex.quote(storage_mode)
+        extra_args = f" --hf-assets-file {q_dir}/hf_assets.tsv" if storage_mode == "hf" else ""
         remote_cmd = (
             f"mkdir -p {q_dir} && "
             f"tar -xf - -C {q_dir} && "
@@ -1039,8 +1058,9 @@ class OpenSshTransport:
             f"bash {q_dir}/setup.sh "
             f"--model-name {q_model} "
             f"--drive-root {q_drive} "
+            f"--storage-mode {q_mode} "
             f"--setup-dir {q_dir} "
-            f"--assets-file {q_dir}/required_assets.txt"
+            f"--assets-file {q_dir}/required_assets.txt{extra_args}"
         )
         try:
             proc = self._run_ssh_with_429_retry(
@@ -1050,7 +1070,7 @@ class OpenSshTransport:
                     self._remote_host,
                     remote_cmd,
                 ],
-                timeout_sec=timeout_sec,
+                timeout_sec=effective_timeout,
                 input_bytes=tar_payload,
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
@@ -1061,6 +1081,55 @@ class OpenSshTransport:
             raise SetupDriveMissingError(f"Drive必須モデル資産が不足しています: {stderr_text}")
         if proc.returncode != 0:
             raise SetupComfyError(f"setup.sh が失敗しました (code={proc.returncode}): {stderr_text}")
+
+    def download_outputs(
+        self,
+        session_name: str,
+        ssh_key_path: Path,
+        *,
+        local_output_dir: Path,
+        remote_output_dir: str = "/content/ComfyUI/output",
+        timeout_sec: int = 300,
+    ) -> int:
+        """VM 上の生成出力ディレクトリを単一 SSH `tar` ストリームでローカルへ安全に回収する。"""
+        local_output_dir.mkdir(parents=True, exist_ok=True)
+        q_remote = shlex.quote(remote_output_dir)
+        remote_cmd = f"if [ -d {q_remote} ]; then tar -C {q_remote} -cf - .; fi"
+        try:
+            proc = self._run_ssh_with_429_retry(
+                lambda force: [
+                    self._ssh_bin,
+                    *build_ssh_options(session_name, ssh_key_path, force=force),
+                    self._remote_host,
+                    remote_cmd,
+                ],
+                timeout_sec=timeout_sec,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise SetupComfyError(f"出力動画のSSH回収に失敗・タイムアウトしました: {exc}") from exc
+        if proc.returncode != 0:
+            stderr_text = self._decode_stderr(proc.stderr).strip()
+            raise SetupComfyError(f"出力動画のSSH回収エラー (code={proc.returncode}): {stderr_text}")
+
+        raw_tar = proc.stdout if isinstance(proc.stdout, bytes) else (proc.stdout or "").encode("utf-8")
+        if not raw_tar:
+            return 0
+
+        extracted_count = 0
+        resolved_root = local_output_dir.resolve()
+        with tarfile.open(fileobj=io.BytesIO(raw_tar), mode="r:*") as tf:
+            for member in tf.getmembers():
+                if not member.isfile():
+                    continue
+                target = (resolved_root / member.name).resolve()
+                if resolved_root not in target.parents:
+                    continue
+                target.parent.mkdir(parents=True, exist_ok=True)
+                extracted = tf.extractfile(member)
+                if extracted is not None:
+                    target.write_bytes(extracted.read())
+                    extracted_count += 1
+        return extracted_count
 
 
 __all__ = [

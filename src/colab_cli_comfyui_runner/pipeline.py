@@ -107,6 +107,11 @@ def preflight_and_acquire_lock(
     manifest_path = model_dir / "model_manifest.json"
     manifest = ModelManifest.from_dict(read_json_file(manifest_path), expected_model_name=model_name)
 
+    if request.storage_mode == "hf" and not manifest.hf_assets:
+        raise JobValidationError(
+            f"storage_mode=hf には model_manifest.json の 'hf_assets' 定義が必要です: {manifest_path}"
+        )
+
     template_path = model_dir / manifest.workflow_template_path
     workflow_template = read_json_file(template_path)
 
@@ -175,6 +180,11 @@ def provision_vm_and_tunnel(
     ssh: SshTransport,
     vm_profiles: Sequence[tuple[str, bool]] = HIGH_TIER_VM_PROFILES,
     start_tunnel: bool = True,
+    skip_drivemount: bool = False,
+    retry_forever: bool = False,
+    vm_retry_interval_sec: int = 300,
+    cancel_event: threading.Event | None = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
 ) -> tuple[VmSessionDto, ExecutionLock]:
     """`F-002`: `colab new` 直前にロックへ `session_name` を記録し、VM起動・Driveマウント・SSH転送を行う。
 
@@ -186,7 +196,13 @@ def provision_vm_and_tunnel(
         lock_manager: ロックマネージャ。
         colab: Colab CLI Seam。
         ssh: SSHトランスポート Seam。
-        vm_profiles: フォールバック試行する `(gpu, high_mem)` 候補一覧（L4より上位のみ）。
+        vm_profiles: フォールバック試行する `(gpu, high_mem)` 候補一覧。
+        start_tunnel: VM確保直後にSSHポート転送を開始するか。
+        skip_drivemount: `True` の場合 `colab drivemount` をスキップする（`hf` モード用）。
+        retry_forever: `True` の場合、全候補が `VmProvisionError` でも待機して無限再試行する。
+        vm_retry_interval_sec: `retry_forever` 時のラウンド間待機秒数。
+        cancel_event: 割り込み停止イベント。
+        sleep_fn: 待機関数（テスト差し替え可）。
 
     Returns:
         `(VmSessionDto, 更新後ExecutionLock)` のタプル。
@@ -199,30 +215,59 @@ def provision_vm_and_tunnel(
 
     updated_lock = lock_manager.update_session_name(lock, session_name)
     last_exc: VmProvisionError | None = None
-    for gpu, high_mem in vm_profiles:
-        try:
-            logger.info("Colab VM 割当を試行中: session=%s, gpu=%s, high_mem=%s", session_name, gpu, high_mem)
-            colab.new_session(session_name, gpu=gpu, high_mem=high_mem)
-            logger.info("Colab VM 起動完了: session=%s, gpu=%s, high_mem=%s", session_name, gpu, high_mem)
-            last_exc = None
-            break
-        except VmProvisionError as exc:
-            last_exc = exc
-            logger.warning(
-                "Colab VM 割当失敗 (gpu=%s, high_mem=%s)、次の候補へフォールバックします: %s",
-                gpu,
-                high_mem,
-                exc,
-            )
+    round_num = 1
+    while True:
+        last_exc = None
+        for gpu, high_mem in vm_profiles:
+            if cancel_event is not None and cancel_event.is_set():
+                raise KeyboardInterrupt
             try:
-                if session_name in colab.list_sessions():
-                    colab.stop_session(session_name)
-            except Exception as stop_exc:
-                logger.warning("失敗後のセッション掃除に失敗しました (%s): %s", session_name, stop_exc)
-    if last_exc is not None:
-        raise last_exc
+                logger.info(
+                    "Colab VM 割当を試行中 (round=%d): session=%s, gpu=%s, high_mem=%s",
+                    round_num,
+                    session_name,
+                    gpu,
+                    high_mem,
+                )
+                colab.new_session(session_name, gpu=gpu, high_mem=high_mem)
+                logger.info("Colab VM 起動完了: session=%s, gpu=%s, high_mem=%s", session_name, gpu, high_mem)
+                last_exc = None
+                break
+            except VmProvisionError as exc:
+                last_exc = exc
+                logger.warning(
+                    "Colab VM 割当失敗 (gpu=%s, high_mem=%s)、次の候補へフォールバックします: %s",
+                    gpu,
+                    high_mem,
+                    exc,
+                )
+                try:
+                    if session_name in colab.list_sessions():
+                        colab.stop_session(session_name)
+                except Exception as stop_exc:
+                    logger.warning("失敗後のセッション掃除に失敗しました (%s): %s", session_name, stop_exc)
+        if last_exc is None:
+            break
+        if not retry_forever:
+            raise last_exc
+        logger.warning(
+            "全 GPU 候補で割当失敗しました (round=%d)。%d 秒後に再試行します（Ctrl+C で停止）。",
+            round_num,
+            vm_retry_interval_sec,
+        )
+        remaining = float(vm_retry_interval_sec)
+        while remaining > 0:
+            if cancel_event is not None and cancel_event.is_set():
+                raise KeyboardInterrupt
+            step = min(1.0, remaining)
+            sleep_fn(step)
+            remaining -= step
+        round_num += 1
 
-    colab.drivemount(session_name)
+    if skip_drivemount:
+        logger.info("storage_mode=hf のため Google Drive マウントをスキップします。")
+    else:
+        colab.drivemount(session_name)
     tunnel = (
         ssh.start_tunnel(session_name, ssh_key_path, local_port=local_port, remote_port=8188) if start_tunnel else None
     )
@@ -265,14 +310,26 @@ def deliver_and_restore_env(
     )
     combined_setup = getattr(ssh, "deliver_and_run_setup", None)
     if callable(combined_setup):
-        combined_setup(
-            payload.session_name,
-            payload.ssh_key_path,
-            files=files_to_send,
-            model_name=payload.model_name,
-            drive_root=payload.drive_root,
-            required_drive_assets=payload.required_drive_assets,
-        )
+        if payload.storage_mode == "hf":
+            combined_setup(
+                payload.session_name,
+                payload.ssh_key_path,
+                files=files_to_send,
+                model_name=payload.model_name,
+                drive_root=payload.drive_root,
+                required_drive_assets=payload.required_drive_assets,
+                storage_mode="hf",
+                hf_assets=[(a.path, a.url, a.min_bytes) for a in payload.hf_assets],
+            )
+        else:
+            combined_setup(
+                payload.session_name,
+                payload.ssh_key_path,
+                files=files_to_send,
+                model_name=payload.model_name,
+                drive_root=payload.drive_root,
+                required_drive_assets=payload.required_drive_assets,
+            )
     else:
         ssh.deliver_files(payload.session_name, payload.ssh_key_path, files_to_send)
         ssh.run_remote_setup(
@@ -641,6 +698,10 @@ def run_batch_pipeline(
             ssh=ssh_transport,
             vm_profiles=request.vm_profiles,
             start_tunnel=False,
+            skip_drivemount=(request.storage_mode == "hf"),
+            retry_forever=request.retry_forever,
+            vm_retry_interval_sec=request.vm_retry_interval_sec,
+            cancel_event=cancel_requested,
         )
         tunnel_handle = vm_session.tunnel_handle
 
@@ -657,6 +718,8 @@ def run_batch_pipeline(
                 dependency_files=_collect_dependency_files(model_dir, manifest),
                 required_drive_assets=manifest.required_drive_assets,
                 drive_root=preflight.drive_root,
+                storage_mode=request.storage_mode,
+                hf_assets=manifest.hf_assets,
             ),
             ssh=ssh_transport,
             api_client=api_client,
@@ -721,6 +784,26 @@ def run_batch_pipeline(
                 consecutive_failures = 0
 
         _mark_remaining_skipped(exec_log, log_path)
+        succeeded_jobs = sum(1 for j in exec_log.jobs if j.status == "succeeded")
+        if request.storage_mode == "hf" and succeeded_jobs > 0:
+            downloader = getattr(ssh_transport, "download_outputs", None)
+            if callable(downloader):
+                if tunnel_handle is not None:
+                    tunnel_handle.close()
+                    tunnel_handle = None
+                out_dir = request.output_download_dir or (request.base_dir / "outputs" / batch_spec.batch_id)
+                logger.info("HFモード: VM停止前に出力動画を回収します -> %s", out_dir)
+                try:
+                    saved_files = downloader(
+                        session_name,
+                        preflight.ssh_key_path,
+                        local_output_dir=out_dir,
+                    )
+                    logger.info("出力動画の回収完了: %d ファイル -> %s", saved_files, out_dir)
+                except CcrBaseError as dl_exc:
+                    had_error = True
+                    last_error_code = dl_exc.error_code
+                    logger.error("出力動画の回収に失敗しました [%s]: %s", dl_exc.error_code, dl_exc)
     except KeyboardInterrupt:
         had_error = True
         last_error_code = last_error_code or "ERR-INTERRUPTED"

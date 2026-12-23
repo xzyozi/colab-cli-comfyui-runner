@@ -27,6 +27,7 @@ BatchStatus = Literal[
 ]
 JobStatus = Literal["pending", "submitted", "succeeded", "failed", "skipped"]
 AssetSource = Literal["local", "drive"]
+StorageMode = Literal["drive", "hf"]
 
 
 def validate_safe_relpath(raw_path: str, *, field_name: str) -> str:
@@ -150,6 +151,30 @@ class NodeTargetMapping:
 
 
 @dataclass(frozen=True)
+class HfAssetSpec:
+    """Hugging Face 直接ダウンロード対象のモデル資産定義。"""
+
+    path: str
+    url: str
+    min_bytes: int = 0
+
+    @classmethod
+    def from_dict(cls, raw: Any, *, field_name: str) -> HfAssetSpec:
+        """辞書から `HfAssetSpec` を生成・検証する。"""
+        if not isinstance(raw, dict):
+            raise JobValidationError(f"{field_name} はオブジェクトで指定してください。")
+        raw_path = _require_str(raw, "path", context=field_name)
+        rel_path = validate_safe_relpath(raw_path, field_name=f"{field_name}.path")
+        url = _require_str(raw, "url", context=field_name).strip()
+        if not url.startswith("https://"):
+            raise JobValidationError(f"{field_name}.url は https:// で始まるURLを指定してください: {url!r}")
+        min_bytes = raw.get("min_bytes", 0)
+        if isinstance(min_bytes, bool) or not isinstance(min_bytes, int) or min_bytes < 0:
+            raise JobValidationError(f"{field_name}.min_bytes は 0 以上の整数で指定してください: {min_bytes!r}")
+        return cls(path=rel_path, url=url, min_bytes=min_bytes)
+
+
+@dataclass(frozen=True)
 class ModelManifest:
     """モデル別定義（`workflows/<model_name>/model_manifest.json`）。"""
 
@@ -163,6 +188,7 @@ class ModelManifest:
     nodes_path: str | None = None
     default_job_timeout_sec: int = 900
     duration_bounds: tuple[int, int] = (4, 15)
+    hf_assets: tuple[HfAssetSpec, ...] = ()
 
     @classmethod
     def from_dict(cls, data: dict[str, Any], *, expected_model_name: str | None = None) -> ModelManifest:
@@ -244,6 +270,14 @@ class ModelManifest:
         ):
             raise JobValidationError("min_duration_sec / max_duration_sec の範囲指定が不正です。")
 
+        raw_hf_assets = data.get("hf_assets")
+        hf_assets: list[HfAssetSpec] = []
+        if raw_hf_assets is not None:
+            if not isinstance(raw_hf_assets, list):
+                raise JobValidationError("hf_assets は配列で指定してください。")
+            for idx, entry in enumerate(raw_hf_assets):
+                hf_assets.append(HfAssetSpec.from_dict(entry, field_name=f"hf_assets[{idx}]"))
+
         return cls(
             schema_version=schema_version,
             model_name=model_name,
@@ -255,6 +289,7 @@ class ModelManifest:
             nodes_path=nodes_path,
             default_job_timeout_sec=timeout,
             duration_bounds=(min_dur, max_dur),
+            hf_assets=tuple(hf_assets),
         )
 
 
@@ -580,6 +615,10 @@ class BatchRunRequestDto:
     ssh_key_path: Path | None = None
     base_dir: Path = field(default_factory=Path.cwd)
     vm_profiles: tuple[tuple[str, bool], ...] = HIGH_TIER_VM_PROFILES
+    storage_mode: StorageMode = "drive"
+    retry_forever: bool = False
+    vm_retry_interval_sec: int = 300
+    output_download_dir: Path | None = None
 
     def __post_init__(self) -> None:
         """入力パラメータの基本制約を検証する。
@@ -596,6 +635,12 @@ class BatchRunRequestDto:
         validate_safe_relpath(self.drive_root, field_name="drive_root")
         if not self.vm_profiles:
             raise JobValidationError("vm_profiles には1つ以上の (gpu, high_mem) 候補を指定してください。")
+        if self.storage_mode not in ("drive", "hf"):
+            raise JobValidationError(f"storage_mode は 'drive' または 'hf' にしてください: {self.storage_mode!r}")
+        if self.vm_retry_interval_sec < 10:
+            raise JobValidationError(
+                f"vm_retry_interval_sec は 10 秒以上で指定してください: {self.vm_retry_interval_sec}"
+            )
 
 
 @dataclass(frozen=True)
@@ -633,6 +678,8 @@ class EnvDeliveryPayloadDto:
     dependency_files: tuple[Path, ...]
     required_drive_assets: tuple[str, ...]
     drive_root: str
+    storage_mode: StorageMode = "drive"
+    hf_assets: tuple[HfAssetSpec, ...] = ()
 
 
 @dataclass(frozen=True)

@@ -458,3 +458,63 @@ def test_open_ssh_transport_deliver_and_run_setup_single_ssh(tmp_path: Path, mon
             drive_root="ComfyUI",
             required_drive_assets=["models/a.safetensors"],
         )
+
+
+def test_open_ssh_transport_hf_mode_and_download_outputs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """HFモードの tar 配送・コマンド引数と、出力 tar 回収（パストラバーサル拒否）を検証する。"""
+    import io
+    import tarfile
+
+    key = tmp_path / "id_ed25519"
+    key.write_text("KEY", encoding="utf-8")
+    setup_sh = tmp_path / "setup.sh"
+    setup_sh.write_text("#!/bin/bash\n", encoding="utf-8")
+    transport = OpenSshTransport()
+
+    sent: list[tuple[list[str], bytes]] = []
+
+    def _run_hf(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[Any]:
+        sent.append((cmd, kwargs.get("input") or b""))
+        return subprocess.CompletedProcess(args=cmd, returncode=0, stdout=b"", stderr=b"")
+
+    monkeypatch.setattr("colab_cli_comfyui_runner.colab_cli.subprocess.run", _run_hf)
+    transport.deliver_and_run_setup(
+        "ccr-hf",
+        key,
+        files=[setup_sh],
+        model_name="minimax_h3",
+        drive_root="ComfyUI",
+        required_drive_assets=["models/a.safetensors"],
+        storage_mode="hf",
+        hf_assets=[("models/a.safetensors", "https://huggingface.co/org/repo/resolve/main/a.safetensors", 1024)],
+    )
+    assert "--storage-mode hf" in sent[0][0][-1]
+    assert "--hf-assets-file /tmp/ccr_setup/hf_assets.tsv" in sent[0][0][-1]
+    with tarfile.open(fileobj=io.BytesIO(sent[0][1]), mode="r:") as tf:
+        hf_member = tf.extractfile("hf_assets.tsv")
+        assert hf_member is not None
+        assert hf_member.read() == (
+            b"models/a.safetensors\thttps://huggingface.co/org/repo/resolve/main/a.safetensors\t1024\n"
+        )
+
+    # download_outputs: 正常ファイルのみ抽出し ../evil.mp4 は拒否すること
+    tar_buf = io.BytesIO()
+    with tarfile.open(fileobj=tar_buf, mode="w") as tf:
+        ok_bytes = b"VIDEO"
+        ok_info = tarfile.TarInfo(name="sub/out.mp4")
+        ok_info.size = len(ok_bytes)
+        tf.addfile(ok_info, io.BytesIO(ok_bytes))
+        bad_bytes = b"BAD"
+        bad_info = tarfile.TarInfo(name="../evil.mp4")
+        bad_info.size = len(bad_bytes)
+        tf.addfile(bad_info, io.BytesIO(bad_bytes))
+
+    monkeypatch.setattr(
+        "colab_cli_comfyui_runner.colab_cli.subprocess.run",
+        lambda cmd, **_kw: subprocess.CompletedProcess(args=cmd, returncode=0, stdout=tar_buf.getvalue(), stderr=b""),
+    )
+    out_dir = tmp_path / "outputs"
+    count = transport.download_outputs("ccr-hf", key, local_output_dir=out_dir)
+    assert count == 1
+    assert (out_dir / "sub" / "out.mp4").read_bytes() == b"VIDEO"
+    assert not (tmp_path / "evil.mp4").exists()

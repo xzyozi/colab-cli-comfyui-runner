@@ -77,6 +77,29 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="試行するGPUプロファイル優先順 (例: A100,G4,A100:hm)",
     )
+    parser.add_argument(
+        "--storage-mode",
+        choices=("drive", "hf"),
+        default=os.environ.get("CCR_STORAGE_MODE", "drive"),
+        help="モデル/出力の保管方式 (drive: Google Driveマウント / hf: Hugging Face直DL＋出力SSH自動回収)",
+    )
+    parser.add_argument(
+        "--retry-forever",
+        action="store_true",
+        help="全GPU候補が HTTP 503 等で割当失敗した場合、待機して無限リトライする（Ctrl+Cで停止）",
+    )
+    parser.add_argument(
+        "--vm-retry-interval-sec",
+        type=int,
+        default=300,
+        help="--retry-forever 時のラウンド間待機秒数 (既定: 300)",
+    )
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=None,
+        help="hf モード時の出力動画ダウンロード先フォルダ (既定: outputs/<batch_id>)",
+    )
     return parser
 
 
@@ -102,6 +125,10 @@ def main(argv: list[str] | None = None) -> int:
             ssh_key_path=args.ssh_key,
             base_dir=args.base_dir.resolve(),
             vm_profiles=vm_profiles,
+            storage_mode=args.storage_mode,
+            retry_forever=args.retry_forever,
+            vm_retry_interval_sec=args.vm_retry_interval_sec,
+            output_download_dir=args.output_dir.resolve() if args.output_dir else None,
         )
         summary = run_batch_pipeline(request)
     except CcrBaseError as exc:

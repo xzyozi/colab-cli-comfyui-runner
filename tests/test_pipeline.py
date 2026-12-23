@@ -309,3 +309,68 @@ def test_tc_l1_011_vm_profile_fallback_above_l4_only(sample_workspace: Path) -> 
     assert attempted == [("A100", False), ("G4", False), ("A100", True)]
     assert all(gpu not in ("L4", "T4", "CPU") for gpu, _ in attempted)
     assert not (sample_workspace / "state" / "active_batch.lock").exists()
+
+
+def test_provision_skip_drivemount_and_retry_forever(sample_workspace: Path) -> None:
+    """skip_drivemount=True で Drive 認証をスキップし、retry_forever=True で 503 後も再試行すること。"""
+    from colab_cli_comfyui_runner.dao import LockManager
+    from colab_cli_comfyui_runner.errors import VmProvisionError
+    from colab_cli_comfyui_runner.pipeline import provision_vm_and_tunnel
+
+    attempts = {"count": 0}
+    sleeps: list[float] = []
+
+    class _FlakyColab(FakeColabCliRunner):
+        def new_session(
+            self,
+            session_name: str,
+            *,
+            gpu: str = "A100",
+            high_mem: bool = True,
+            timeout_sec: int = 300,
+        ) -> None:
+            attempts["count"] += 1
+            self.calls.append(("new", session_name, gpu, high_mem))
+            if attempts["count"] <= 2:
+                raise VmProvisionError("HTTP 503")
+            self.active_sessions.add(session_name)
+
+    lock_mgr = LockManager(sample_workspace / "state" / "active_batch.lock", is_pid_alive=lambda _pid: True)
+    lock = lock_mgr.acquire("b_hf", has_active_session=lambda _s: False)
+    colab = _FlakyColab(cu_balances=[100.0])
+    try:
+        _session, _updated = provision_vm_and_tunnel(
+            session_name="ccr-hf-1",
+            local_port=8188,
+            ssh_key_path=sample_workspace / "id_ed25519",
+            lock=lock,
+            lock_manager=lock_mgr,
+            colab=colab,
+            ssh=FakeSshTransport(),
+            vm_profiles=(("L4", False),),
+            start_tunnel=False,
+            skip_drivemount=True,
+            retry_forever=True,
+            vm_retry_interval_sec=10,
+            sleep_fn=sleeps.append,
+        )
+    finally:
+        lock_mgr.release(lock)
+
+    assert attempts["count"] == 3
+    assert len(sleeps) == 20
+    assert not any(c[0] == "drivemount" for c in colab.calls)
+
+
+def test_real_minimax_h3_manifest_has_hf_assets() -> None:
+    """実運用の minimax_h3/model_manifest.json が 5 件の HTTPS hf_assets を定義していること。"""
+    from colab_cli_comfyui_runner.dao import read_json_file
+    from colab_cli_comfyui_runner.models import ModelManifest
+
+    repo_root = Path(__file__).resolve().parent.parent
+    manifest = ModelManifest.from_dict(
+        read_json_file(repo_root / "workflows" / "minimax_h3" / "model_manifest.json"),
+        expected_model_name="minimax_h3",
+    )
+    assert len(manifest.hf_assets) == 5
+    assert all(a.url.startswith("https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/") for a in manifest.hf_assets)
