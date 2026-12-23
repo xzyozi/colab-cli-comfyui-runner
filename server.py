@@ -140,7 +140,7 @@ def build_launch_ps1(
         raise ValueError(f"storage_mode は 'drive' または 'hf' を指定してください: {storage_mode!r}")
     if retry_forever and (isinstance(vm_retry_interval_sec, bool) or int(vm_retry_interval_sec) < 10):
         raise ValueError("vm_retry_interval_sec は 10 秒以上で指定してください。")
-    cleaned_out = output_dir.strip()
+    cleaned_out = output_dir.strip().strip('"').strip("'").strip()
 
     rel_batch = batch_path.resolve().relative_to(runner_dir.resolve()).as_posix()
     lines = [
