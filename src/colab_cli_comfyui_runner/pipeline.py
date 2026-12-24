@@ -792,12 +792,14 @@ def run_batch_pipeline(
         exec_log.status = "running"
         atomic_write_json(log_path, exec_log.to_dict())
 
+        # VM確保待ち・環境復元（--retry-forever の待機時間含む）はバッチ予算時間から除外する。
+        budget_started_monotonic = clock()
         consecutive_failures = 0
         for idx, job in enumerate(batch_spec.jobs):
             if cancel_requested.is_set():
                 had_error = True
                 break
-            elapsed_total = clock() - started_monotonic
+            elapsed_total = clock() - budget_started_monotonic
             if elapsed_total >= batch_spec.max_batch_duration_sec:
                 logger.warning(
                     "バッチ予算時間 (%ds) に達したため残りのジョブをスキップして停止します。",

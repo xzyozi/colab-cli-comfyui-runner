@@ -154,15 +154,15 @@ def test_tc_l1_008_budget_and_consecutive_failures_skip_remaining(sample_workspa
     }
     (sample_workspace / "batches" / "b1.json").write_text(json.dumps(batch_data), encoding="utf-8")
 
-    # 1) 時間予算超過
-    ticks = iter([0.0, 10.0, 10.0, 20.0, 650.0, 660.0])
+    # 1) 時間予算超過（VM割当待ち 10000s は除外し、実行開始後 650s で停止すること）
+    ticks = iter([0.0, 10000.0, 10010.0, 10020.0, 10030.0, 10650.0, 10660.0])
     colab = FakeColabCliRunner(cu_balances=[50.0, 49.0])
     summary = run_batch_pipeline(
         _make_request(sample_workspace),
         colab=colab,
         ssh=FakeSshTransport(),
         api_client_factory=lambda _port: FakeComfyApiClient(),
-        clock=lambda: next(ticks, 700.0),
+        clock=lambda: next(ticks, 10700.0),
     )
     assert summary.succeeded_count == 1
     assert summary.skipped_count == 2
