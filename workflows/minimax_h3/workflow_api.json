@@ -1,0 +1,361 @@
+{
+  "115": {
+    "inputs": {
+      "aspect_ratio": "9:16 (Portrait Widescreen)",
+      "megapixels": 0.7,
+      "multiple": 32
+    },
+    "class_type": "ResolutionSelector",
+    "_meta": {
+      "title": "解像度セレクター",
+      "cnr_id": "comfy-core",
+      "ver": "0.30.1"
+    }
+  },
+  "119": {
+    "inputs": {
+      "frame_rate": 24,
+      "loop_count": 0,
+      "filename_prefix": "MiniMax_H3_I2V",
+      "format": "video/h264-mp4",
+      "pix_fmt": "yuv420p",
+      "crf": 12,
+      "save_metadata": false,
+      "trim_to_audio": false,
+      "pingpong": false,
+      "save_output": true,
+      "images": [
+        "133",
+        0
+      ],
+      "audio": [
+        "134",
+        0
+      ]
+    },
+    "class_type": "VHS_VideoCombine",
+    "_meta": {
+      "title": "Video Combine 🎥🅥🅗🅢",
+      "cnr_id": "comfyui-videohelpersuite",
+      "aux_id": "Kosinkadink/ComfyUI-VideoHelperSuite",
+      "ver": "4ee72c065db22c9d96c2427954dc69e7b908444b"
+    }
+  },
+  "121": {
+    "inputs": {
+      "vae_name": "minimax_h3_video_vae_int8_convrot.safetensors"
+    },
+    "class_type": "VAELoader",
+    "_meta": {
+      "title": "VAEを読み込む",
+      "cnr_id": "comfy-core",
+      "ver": "0.30.1"
+    }
+  },
+  "122": {
+    "inputs": {
+      "vae_name": "minimax_h3_audio_vae_fp32.safetensors"
+    },
+    "class_type": "VAELoader",
+    "_meta": {
+      "title": "VAEを読み込む",
+      "cnr_id": "comfy-core",
+      "ver": "0.30.1"
+    }
+  },
+  "127": {
+    "inputs": {
+      "clip_name": "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+      "type": "minimax",
+      "device": "default"
+    },
+    "class_type": "CLIPLoader",
+    "_meta": {
+      "title": "CLIPを読み込む",
+      "cnr_id": "comfy-core",
+      "ver": "0.30.1"
+    }
+  },
+  "130": {
+    "inputs": {
+      "prompt": [
+        "173",
+        0
+      ],
+      "width": [
+        "115",
+        0
+      ],
+      "height": [
+        "115",
+        1
+      ],
+      "length": [
+        "177",
+        1
+      ],
+      "clip": [
+        "137",
+        1
+      ],
+      "vae": [
+        "121",
+        0
+      ],
+      "first_frame": [
+        "182",
+        0
+      ]
+    },
+    "class_type": "MiniMaxH3ImageToVideo",
+    "_meta": {
+      "title": "MiniMax H3 画像から動画へ",
+      "cnr_id": "comfy-core",
+      "ver": "0.30.1"
+    }
+  },
+  "132": {
+    "inputs": {
+      "value": 10
+    },
+    "class_type": "PrimitiveFloat",
+    "_meta": {
+      "title": "Float (duration)",
+      "cnr_id": "comfy-core",
+      "ver": "0.30.1"
+    }
+  },
+  "133": {
+    "inputs": {
+      "samples": [
+        "153",
+        0
+      ],
+      "vae": [
+        "121",
+        0
+      ]
+    },
+    "class_type": "VAEDecode",
+    "_meta": {
+      "title": "VAEデコード",
+      "cnr_id": "comfy-core",
+      "ver": "0.30.1"
+    }
+  },
+  "134": {
+    "inputs": {
+      "samples": [
+        "153",
+        0
+      ],
+      "vae": [
+        "122",
+        0
+      ]
+    },
+    "class_type": "VAEDecodeAudio",
+    "_meta": {
+      "title": "VAEデコード音声",
+      "cnr_id": "comfy-core",
+      "ver": "0.30.1"
+    }
+  },
+  "135": {
+    "inputs": {
+      "unet_name": "minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+      "weight_dtype": "default"
+    },
+    "class_type": "UNETLoader",
+    "_meta": {
+      "title": "拡散モデルを読み込む",
+      "cnr_id": "comfy-core",
+      "ver": "0.30.1"
+    }
+  },
+  "137": {
+    "inputs": {
+      "PowerLoraLoaderHeaderWidget": {
+        "type": "PowerLoraLoaderHeaderWidget"
+      },
+      "lora_1": {
+        "on": false,
+        "lora": "Your_Character_LoRA_Here.safetensors",
+        "strength": 1
+      },
+      "➕ Add Lora": "",
+      "model": [
+        "135",
+        0
+      ],
+      "clip": [
+        "127",
+        0
+      ]
+    },
+    "class_type": "Power Lora Loader (rgthree)",
+    "_meta": {
+      "title": "Power Lora Loader (rgthree)",
+      "cnr_id": "rgthree-comfy",
+      "ver": "6b76ee6f2c5a007710b5a16f97c94330d6ecc871"
+    }
+  },
+  "147": {
+    "inputs": {
+      "steps": 8,
+      "alpha": 0.79,
+      "beta": 0.5,
+      "model": [
+        "158",
+        0
+      ]
+    },
+    "class_type": "BetaSamplingScheduler",
+    "_meta": {
+      "title": "ベータサンプリングスケジューラー",
+      "cnr_id": "comfy-core",
+      "ver": "0.30.1"
+    }
+  },
+  "148": {
+    "inputs": {
+      "steps": 3,
+      "start_at_sigma": 0.8,
+      "end_at_sigma": 0,
+      "spacing": "linear",
+      "sigmas": [
+        "147",
+        0
+      ]
+    },
+    "class_type": "ExtendIntermediateSigmas",
+    "_meta": {
+      "title": "ExtendIntermediateSigmas",
+      "cnr_id": "comfy-core",
+      "ver": "0.30.1"
+    }
+  },
+  "149": {
+    "inputs": {
+      "model": [
+        "158",
+        0
+      ],
+      "conditioning": [
+        "130",
+        0
+      ]
+    },
+    "class_type": "BasicGuider",
+    "_meta": {
+      "title": "基本ガイダー",
+      "cnr_id": "comfy-core",
+      "ver": "0.30.1"
+    }
+  },
+  "150": {
+    "inputs": {
+      "sampler_name": "euler"
+    },
+    "class_type": "KSamplerSelect",
+    "_meta": {
+      "title": "Kサンプラー選択",
+      "cnr_id": "comfy-core",
+      "ver": "0.30.1"
+    }
+  },
+  "153": {
+    "inputs": {
+      "noise": [
+        "154",
+        0
+      ],
+      "guider": [
+        "149",
+        0
+      ],
+      "sampler": [
+        "150",
+        0
+      ],
+      "sigmas": [
+        "148",
+        0
+      ],
+      "latent_image": [
+        "130",
+        1
+      ]
+    },
+    "class_type": "SamplerCustomAdvanced",
+    "_meta": {
+      "title": "カスタムサンプラー（高度）",
+      "cnr_id": "comfy-core",
+      "ver": "0.30.1"
+    }
+  },
+  "154": {
+    "inputs": {
+      "noise_seed": 664056573964655
+    },
+    "class_type": "RandomNoise",
+    "_meta": {
+      "title": "ランダムノイズ",
+      "cnr_id": "comfy-core",
+      "ver": "0.30.1"
+    }
+  },
+  "158": {
+    "inputs": {
+      "lora_name": "minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors",
+      "strength_model": 1,
+      "model": [
+        "137",
+        0
+      ]
+    },
+    "class_type": "LoraLoaderModelOnly",
+    "_meta": {
+      "title": "Turbo LoRA (Always On, Don't Touch)",
+      "cnr_id": "comfy-core",
+      "ver": "0.30.1"
+    }
+  },
+  "173": {
+    "inputs": {
+      "value": "A portrait subject turns gently toward the camera with subtle natural breathing and blinking, soft warm indoor lighting, smooth cinematic camera motion."
+    },
+    "class_type": "PrimitiveStringMultiline",
+    "_meta": {
+      "title": "Your Prompt Here",
+      "cnr_id": "comfy-core",
+      "ver": "0.30.1"
+    }
+  },
+  "177": {
+    "inputs": {
+      "expression": "max(5, round(a * 24)) + (5 - (max(5, round(a * 24)) % 17)) % 17",
+      "values.a": [
+        "132",
+        0
+      ]
+    },
+    "class_type": "ComfyMathExpression",
+    "_meta": {
+      "title": "数式",
+      "cnr_id": "comfy-core",
+      "ver": "0.30.1"
+    }
+  },
+  "182": {
+    "inputs": {
+      "image": "example.png"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "画像を読み込む",
+      "cnr_id": "comfy-core",
+      "ver": "0.30.1"
+    }
+  }
+}

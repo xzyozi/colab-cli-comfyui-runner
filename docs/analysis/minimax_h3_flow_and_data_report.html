@@ -1,0 +1,589 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>MiniMax H3 実行フロー &amp; 周辺データ構成レポート</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --panel: #1e293b;
+      --panel-alt: #162032;
+      --border: #334155;
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --accent-2: #818cf8;
+      --ok: #34d399;
+      --warn: #fbbf24;
+      --danger: #f87171;
+      --code-bg: #0b1220;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Hiragino Kaku Gothic ProN", "Yu Gothic UI", Meiryo, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.65;
+    }
+    .container {
+      max-width: 1200px;
+      margin: 0 auto;
+      padding: 28px 20px 64px;
+    }
+    header {
+      background: linear-gradient(135deg, #1e293b 0%, #0f172a 100%);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 24px 28px;
+      margin-bottom: 24px;
+    }
+    h1 {
+      margin: 0 0 8px;
+      font-size: 1.65rem;
+      color: #f8fafc;
+    }
+    .meta {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px 18px;
+      color: var(--muted);
+      font-size: 0.9rem;
+    }
+    .badge {
+      display: inline-block;
+      padding: 2px 10px;
+      border-radius: 999px;
+      font-size: 0.78rem;
+      font-weight: 600;
+      border: 1px solid var(--border);
+      background: var(--panel-alt);
+    }
+    .badge.ok { color: var(--ok); border-color: rgba(52, 211, 153, 0.4); }
+    .badge.warn { color: var(--warn); border-color: rgba(251, 191, 36, 0.4); }
+    .badge.info { color: var(--accent); border-color: rgba(56, 189, 248, 0.4); }
+    nav.toc {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin: 0 0 24px;
+    }
+    nav.toc a {
+      text-decoration: none;
+      color: var(--accent);
+      background: var(--panel);
+      border: 1px solid var(--border);
+      padding: 6px 12px;
+      border-radius: 8px;
+      font-size: 0.88rem;
+    }
+    nav.toc a:hover { border-color: var(--accent); }
+    section {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 22px 24px;
+      margin-bottom: 22px;
+    }
+    h2 {
+      margin: 0 0 14px;
+      font-size: 1.25rem;
+      color: #f1f5f9;
+      border-left: 4px solid var(--accent);
+      padding-left: 10px;
+    }
+    h3 {
+      margin: 18px 0 8px;
+      font-size: 1.04rem;
+      color: #cbd5e1;
+    }
+    p { margin: 8px 0; }
+    code, pre {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      background: var(--code-bg);
+      border: 1px solid #233046;
+      border-radius: 6px;
+    }
+    code { padding: 1px 6px; font-size: 0.88em; color: #7dd3fc; }
+    pre {
+      padding: 14px 16px;
+      overflow-x: auto;
+      font-size: 0.85rem;
+      line-height: 1.5;
+      color: #cbd5e1;
+    }
+    .grid-2 {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+      gap: 16px;
+    }
+    .grid-3 {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
+      gap: 14px;
+    }
+    .card {
+      background: var(--panel-alt);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px 16px;
+    }
+    .card-title {
+      font-weight: 700;
+      margin-bottom: 6px;
+      color: #f8fafc;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin-top: 10px;
+      font-size: 0.9rem;
+    }
+    th, td {
+      border: 1px solid var(--border);
+      padding: 8px 10px;
+      text-align: left;
+      vertical-align: top;
+    }
+    th {
+      background: var(--panel-alt);
+      color: #f1f5f9;
+      font-weight: 600;
+    }
+    tr:nth-child(even) td { background: rgba(15, 23, 42, 0.35); }
+    .flow-diagram {
+      width: 100%;
+      overflow-x: auto;
+      background: var(--code-bg);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px;
+      margin-top: 10px;
+    }
+    .steps-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: stretch;
+      gap: 10px;
+      margin-top: 10px;
+    }
+    .step-box {
+      flex: 1 1 160px;
+      min-width: 155px;
+      background: var(--panel-alt);
+      border: 1px solid var(--border);
+      border-top: 3px solid var(--accent);
+      border-radius: 8px;
+      padding: 10px 12px;
+      font-size: 0.86rem;
+    }
+    .step-box.cli { border-top-color: var(--accent-2); }
+    .step-num {
+      font-size: 0.75rem;
+      font-weight: 700;
+      color: var(--accent);
+      text-transform: uppercase;
+      margin-bottom: 4px;
+    }
+    .step-box.cli .step-num { color: var(--accent-2); }
+    .note {
+      border-left: 3px solid var(--warn);
+      background: rgba(251, 191, 36, 0.08);
+      padding: 10px 14px;
+      border-radius: 0 8px 8px 0;
+      font-size: 0.9rem;
+      margin-top: 12px;
+    }
+    .ok-box {
+      border-left: 3px solid var(--ok);
+      background: rgba(52, 211, 153, 0.08);
+      padding: 10px 14px;
+      border-radius: 0 8px 8px 0;
+      font-size: 0.9rem;
+      margin-top: 12px;
+    }
+    ul { margin: 6px 0; padding-left: 20px; }
+    li { margin: 4px 0; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <h1>MiniMax H3 実行フロー &amp; 周辺データ構成レポート</h1>
+      <div class="meta">
+        <span>リポジトリ: <code>xzyozi/colab-cli-comfyui-runner</code></span>
+        <span>対象ブランチ: <code>develop</code> (<code>9804cd5</code>)</span>
+        <span>作成日時: 2026-12-17</span>
+        <span class="badge ok">PR #6 / #9 / #10 マージ済み</span>
+        <span class="badge warn">Issue #4 / #8 対応中</span>
+      </div>
+    </header>
+
+    <nav class="toc">
+      <a href="#sec-overview">1. 全体像（2つの実行経路）</a>
+      <a href="#sec-notebook-flow">2. Colab ノートブック処理フロー</a>
+      <a href="#sec-cli-flow">3. ccr CLI 無人バッチフロー</a>
+      <a href="#sec-drive-map">4. Google Drive &amp; リポ周辺データマップ</a>
+      <a href="#sec-priority">5. 設定・入力の解決優先順位</a>
+      <a href="#sec-workflow-nodes">6. ワークフロー内部ノードとモデル一覧</a>
+      <a href="#sec-status">7. 現状ステータスと次のステップ</a>
+    </nav>
+
+    <!-- 1. 全体像 -->
+    <section id="sec-overview">
+      <h2>1. 全体像（2つの実行経路の比較）</h2>
+      <p>本システムは、<strong>Colab ブラウザ上での対話検証（GUI 中心）</strong> と、<strong>ローカル PC から Colab CLI を叩く無人バッチ実行（<code>ccr</code>）</strong> の 2 系統で構成されています。モデル重みと入出力ファイルは Google Drive（<code>MyDrive/ComfyUI/</code>）で共有します。</p>
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-title">
+            <span>経路 A：Colab ノートブック（GUI 検証・手動投入）</span>
+            <span class="badge ok">稼働可能</span>
+          </div>
+          <ul>
+            <li>入口：<code>notebooks/minimax_h3_verify.ipynb</code></li>
+            <li>切替：<code>WORKFLOW_MODE = "ref2va_charprofile" | "i2v"</code></li>
+            <li>Drive 連携：モデル・画像・プロンプト・ワークフロー・<code>batches/</code>・出力動画・<code>.prompt.txt</code>・API JSON 自動保存まで完全対応</li>
+            <li>実行方式：Web UI（Proxy URL）上で <strong>Queue Prompt</strong> を押して生成</li>
+          </ul>
+        </div>
+        <div class="card">
+          <div class="card-title">
+            <span>経路 B：<code>ccr</code> CLI（無人スポットバッチ）</span>
+            <span class="badge warn">Step B 待ち</span>
+          </div>
+          <ul>
+            <li>入口：<code>scripts/run_batch.py</code> / <code>src/colab_cli_comfyui_runner/cli.py</code></li>
+            <li>入力：ローカル <code>workflows/&lt;model_name&gt;/model_manifest.json</code> + <code>workflow_api.json</code> + <code>batches/*.json</code></li>
+            <li>実行方式：VM起動 → Driveマウント → <code>setup.sh</code> → <code>/prompt</code> API 投入・監視 → VM自動停止</li>
+            <li>現状：雛形（<code>*.template.json</code>）と自動保存機構は導入済み。実機での API JSON 回収後に本稼働可能</li>
+          </ul>
+        </div>
+      </div>
+
+      <div class="flow-diagram">
+        <svg viewBox="0 0 980 210" width="100%" height="210" xmlns="http://www.w3.org/2000/svg" style="min-width:760px">
+          <defs>
+            <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8"/>
+            </marker>
+          </defs>
+          <!-- Shared Drive -->
+          <rect x="20" y="20" width="210" height="170" rx="10" fill="#162032" stroke="#34d399" stroke-width="1.5"/>
+          <text x="125" y="46" text-anchor="middle" fill="#34d399" font-size="13" font-weight="bold">Google Drive (ComfyUI/)</text>
+          <text x="35" y="72" fill="#cbd5e1" font-size="11">• models/ (約42GB+重み)</text>
+          <text x="35" y="92" fill="#cbd5e1" font-size="11">• input/ (CharProfile/衣装/背景)</text>
+          <text x="35" y="112" fill="#cbd5e1" font-size="11">• prompts/ (.txt差し替え管理)</text>
+          <text x="35" y="132" fill="#cbd5e1" font-size="11">• workflows/ (定義 &amp; exported/)</text>
+          <text x="35" y="152" fill="#cbd5e1" font-size="11">• batches/ (バッチ上書き)</text>
+          <text x="35" y="172" fill="#cbd5e1" font-size="11">• output/ (動画 + .prompt.txt)</text>
+
+          <!-- GitHub -->
+          <rect x="275" y="20" width="195" height="170" rx="10" fill="#162032" stroke="#38bdf8" stroke-width="1.5"/>
+          <text x="372" y="46" text-anchor="middle" fill="#38bdf8" font-size="13" font-weight="bold">GitHub (develop)</text>
+          <text x="290" y="75" fill="#cbd5e1" font-size="11">• notebooks/minimax_h3_verify</text>
+          <text x="290" y="95" fill="#cbd5e1" font-size="11">• workflows/minimax_h3/</text>
+          <text x="290" y="115" fill="#cbd5e1" font-size="11">• batches/ 既定テンプレート</text>
+          <text x="290" y="135" fill="#cbd5e1" font-size="11">• scripts/stage_minimax_h3.sh</text>
+          <text x="290" y="155" fill="#cbd5e1" font-size="11">• scripts/setup.sh</text>
+          <text x="290" y="175" fill="#cbd5e1" font-size="11">• src/ (ccr CLI オーケストレータ)</text>
+
+          <!-- Path A -->
+          <rect x="520" y="20" width="205" height="75" rx="10" fill="#1e293b" stroke="#38bdf8" stroke-width="1.5"/>
+          <text x="622" y="44" text-anchor="middle" fill="#f8fafc" font-size="12" font-weight="bold">経路A: Colab Notebook</text>
+          <text x="535" y="64" fill="#94a3b8" font-size="11">Drive優先→GitHubフォールバック</text>
+          <text x="535" y="82" fill="#34d399" font-size="11">Web UI + API自動エクスポート</text>
+
+          <!-- Path B -->
+          <rect x="520" y="115" width="205" height="75" rx="10" fill="#1e293b" stroke="#818cf8" stroke-width="1.5"/>
+          <text x="622" y="139" text-anchor="middle" fill="#f8fafc" font-size="12" font-weight="bold">経路B: ccr CLI バッチ</text>
+          <text x="535" y="159" fill="#94a3b8" font-size="11">ローカルmanifest + workflow_api</text>
+          <text x="535" y="177" fill="#fbbf24" font-size="11">Step B で exported/ を取り込み</text>
+
+          <!-- Colab VM -->
+          <rect x="770" y="40" width="190" height="130" rx="10" fill="#162032" stroke="#f8fafc" stroke-width="1.2"/>
+          <text x="865" y="66" text-anchor="middle" fill="#f8fafc" font-size="13" font-weight="bold">Colab A100 VM</text>
+          <text x="785" y="90" fill="#cbd5e1" font-size="11">• ComfyUI (:8188)</text>
+          <text x="785" y="110" fill="#cbd5e1" font-size="11">• input/drive_assets リンク</text>
+          <text x="785" y="130" fill="#cbd5e1" font-size="11">• models/* リンク</text>
+          <text x="785" y="150" fill="#cbd5e1" font-size="11">• output -&gt; Drive直結保存</text>
+
+          <line x1="230" y1="60" x2="518" y2="55" stroke="#38bdf8" stroke-width="1.5" marker-end="url(#arrow)"/>
+          <line x1="470" y1="60" x2="518" y2="60" stroke="#38bdf8" stroke-width="1.5" marker-end="url(#arrow)"/>
+          <line x1="470" y1="150" x2="518" y2="150" stroke="#38bdf8" stroke-width="1.5" marker-end="url(#arrow)"/>
+          <line x1="725" y1="60" x2="768" y2="85" stroke="#38bdf8" stroke-width="1.5" marker-end="url(#arrow)"/>
+          <line x1="725" y1="150" x2="768" y2="125" stroke="#38bdf8" stroke-width="1.5" marker-end="url(#arrow)"/>
+        </svg>
+      </div>
+    </section>
+
+    <!-- 2. Colab ノートブック処理フロー -->
+    <section id="sec-notebook-flow">
+      <h2>2. Colab ノートブック処理フロー（<code>minimax_h3_verify.ipynb</code>）</h2>
+      <p>セル 1〜6 を上から順に実行する流れです。セル 2 の <code>WORKFLOW_MODE</code>（<code>"ref2va_charprofile"</code> / <code>"i2v"</code>）を環境変数 <code>CCR_WORKFLOW_MODE</code> でセル 3 に引き継ぎます。</p>
+      <div class="steps-row">
+        <div class="step-box">
+          <div class="step-num">Cell 1: GPU 確認</div>
+          <code>nvidia-smi</code> で A100/G4/H100 とメモリ・ディスク残量を確認。CPU ランタイム時は停止。
+        </div>
+        <div class="step-box">
+          <div class="step-num">Cell 2: 資産検証</div>
+          Drive マウント後に必須 5 モデル（共通3＋モード別2）の実在と GiB サイズを検証。
+        </div>
+        <div class="step-box">
+          <div class="step-num">Cell 3: 環境構築 &amp; 注入</div>
+          ComfyUI 導入・カスタムノード・LoRA DL・シンボリックリンク・外部入力/ワークフロー解決・<code>ccr_autoload</code> 設置。
+        </div>
+        <div class="step-box">
+          <div class="step-num">Cell 4: ComfyUI 起動</div>
+          <code>main.py --port 8188</code> 起動後 Proxy URL を発行。Web UI を開くと自動でグラフ読込＆API JSON 書き出し。
+        </div>
+        <div class="step-box">
+          <div class="step-num">Cell 5: 出力 &amp; 履歴保存</div>
+          <code>/history</code> から動画別 <code>.prompt.txt</code> を Drive <code>output/</code> へ保存し、出力ファイル一覧とログ末尾を表示。
+        </div>
+        <div class="step-box">
+          <div class="step-num">Cell 6: 終了処理</div>
+          <code>drive.flush_and_unmount()</code> で Drive キャッシュを確実にフラッシュし課金停止準備。
+        </div>
+      </div>
+
+      <h3>Cell 3（自動ロード＆API 自動保存）の内部メカニズム</h3>
+      <ul>
+        <li><strong>ワークフロー/設定取得</strong>：<code>fetch_workflow_asset</code> が <code>MyDrive/ComfyUI/workflows/</code> → GitHub <code>develop</code> → 作業ブランチの順で読込。Drive の JSON/<code>nodes.txt</code> が破損・空なら <code>[WARN]</code> を出して GitHub へ自動フォールバック。</li>
+        <li><strong>動的ノード制御（Ref2VA）</strong>：<code>inject_ref2va_inputs</code> が衣装（Node <code>172</code>）と背景（Node <code>173</code>）の存在を確認し、未配置時は <code>Node 136</code> へのリンクを切断して <code>mode = 2</code>（無効化）へ自動切替。</li>
+        <li><strong>API 形式自動保存（<code>AUTO_EXPORT_API = True</code>）</strong>：<code>ccr_autoload/__init__.py</code> が <code>POST /ccr/export_api</code> を待ち受け、ブラウザで Web UI を開いた直後に <code>autoload.js</code> が <code>app.graphToPrompt()</code> の <code>output</code> を自動保存（例：<code>workflow_api_ref2va_full.json</code> / <code>workflow_api_i2v.json</code>）。</li>
+      </ul>
+    </section>
+
+    <!-- 3. ccr CLI フロー -->
+    <section id="sec-cli-flow">
+      <h2>3. <code>ccr</code> CLI 無人スポットバッチフロー（<code>pipeline.py</code>）</h2>
+      <p>ローカル PC から複数ジョブを自動実行・自動停止する設計（機能契約 <code>F-001</code>〜<code>F-006</code>）です。</p>
+      <div class="steps-row">
+        <div class="step-box cli">
+          <div class="step-num">F-001: 事前検証</div>
+          ローカル <code>workflows/&lt;model&gt;/model_manifest.json</code> と <code>workflow_api.json</code>・バッチJSON検証、排他ロック取得、<code>colab usage</code> で CU 残高チェック。
+        </div>
+        <div class="step-box cli">
+          <div class="step-num">F-002: VM 確保</div>
+          高スペック VM 候補で <code>colab new</code> → <code>colab drivemount</code> → SSH トンネル（<code>8188</code>）開設。
+        </div>
+        <div class="step-box cli">
+          <div class="step-num">F-003: 環境復元</div>
+          <code>scripts/setup.sh</code>・<code>nodes.txt</code>・<code>requirements.txt</code> を配送し実行（<code>nodes.txt</code> の <code>\r</code> 除去対応済み）。ComfyUI <code>/system_stats</code> 応答待機。
+        </div>
+        <div class="step-box cli">
+          <div class="step-num">F-004: 投入 &amp; 監視</div>
+          ローカル素材を <code>/upload/image</code> で送信、Drive 素材を <code>drive_assets/...</code> に解決し、<code>inject_workflow_params</code> 後に <code>/prompt</code> 投入・WS/<code>/history</code> 完了監視。
+        </div>
+        <div class="step-box cli">
+          <div class="step-num">F-005/006: 停止 &amp; 記録</div>
+          成否に関わらず <code>finally</code> で VM を停止し、<code>logs/cu_usage_history.jsonl</code> へ CU 消費履歴を記録。
+        </div>
+      </div>
+      <div class="note">
+        <strong>注意（CLI 側の仕様）</strong>：<code>ccr</code> CLI はローカルの <code>workflows/&lt;model_name&gt;/</code> を参照し、ノートブック用の動的スキップを持たないため、Ref2VA の「衣装/背景あり・なし」はバリアント別ディレクトリ（案 A）として <code>workflow_api.json</code> + <code>model_manifest.json</code> を用意する方針です。
+      </div>
+    </section>
+
+    <!-- 4. Drive & Repo Map -->
+    <section id="sec-drive-map">
+      <h2>4. Google Drive &amp; リポジトリ周辺データマップ</h2>
+      <div class="grid-2">
+        <div>
+          <h3>Google Drive フォルダ構成（<code>MyDrive/ComfyUI/</code>）</h3>
+          <table>
+            <thead>
+              <tr><th>パス</th><th>用途・リンク先・管理方式</th></tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>models/*</code></td>
+                <td><code>diffusion_models</code>, <code>text_encoders</code>, <code>vae</code>, <code>loras</code>, <code>embeddings</code>。<code>stage_minimax_h3.sh</code> または Civitai Token で配置し VM へリンク。</td>
+              </tr>
+              <tr>
+                <td><code>input/</code></td>
+                <td>VM 内 <code>input/drive_assets/</code> へリンク。画像（<code>.png/.jpg/.jpeg/.webp</code>）を置くだけで自動検出。任意で <code>ref2va_input.json</code> / <code>i2v_input.json</code> / <code>prompt.txt</code> も配置可能。</td>
+              </tr>
+              <tr>
+                <td><code>prompts/</code></td>
+                <td>初回に <code>ref2va_default.txt</code> / <code>i2v_default.txt</code> / <code>README.md</code> を自動保存。任意名 <code>.txt</code> を複数保存して切替可能。<code>active.txt</code> で固定上書き。</td>
+              </tr>
+              <tr>
+                <td><code>workflows/</code></td>
+                <td><code>video_minimax_h3_*.json</code>, <code>nodes.txt</code>, 任意で <code>model_manifest.json</code> / <code>workflow_api.json</code> を優先配置可能。<code>exported/</code> へ API 形式を自動書き出し。</td>
+              </tr>
+              <tr>
+                <td><code>batches/</code></td>
+                <td><code>minimax_h3_*_input.json</code> を置けばリポ規定より優先読込（破損時は警告＋GitHub フォールバック）。</td>
+              </tr>
+              <tr>
+                <td><code>output/</code></td>
+                <td>VM 内 <code>ComfyUI/output</code> の実体。動画 MP4 とセル 5 生成の <code>&lt;動画名&gt;.prompt.txt</code> を保存。</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <div>
+          <h3>リポジトリ主要ファイル（<code>develop</code>）</h3>
+          <table>
+            <thead>
+              <tr><th>ファイル</th><th>役割</th></tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>notebooks/minimax_h3_verify.ipynb</code></td>
+                <td>Colab 検証・GUI 起動・外部データ注入・API 自動書き出しノートブック。</td>
+              </tr>
+              <tr>
+                <td><code>workflows/minimax_h3/video_minimax_h3_i2v.json</code></td>
+                <td>FL2VA I2V 用 GUI ワークフロー定義。</td>
+              </tr>
+              <tr>
+                <td><code>workflows/minimax_h3/video_minimax_h3_ref2va_charprofile.json</code></td>
+                <td>Ref2VA（CharProfile 4面切出＋衣装＋任意背景）GUI ワークフロー定義。</td>
+              </tr>
+              <tr>
+                <td><code>workflows/minimax_h3/nodes.txt</code></td>
+                <td>必須カスタムノード 3 本（<code>ComfyUI-KJNodes</code>, <code>ComfyUI-VideoHelperSuite</code>, <code>rgthree-comfy</code>）。</td>
+              </tr>
+              <tr>
+                <td><code>workflows/minimax_h3/*.template.json</code> &amp; <code>README.md</code></td>
+                <td>I2V / Ref2VA 用の <code>model_manifest.json</code> 雛形と回収手順。</td>
+              </tr>
+              <tr>
+                <td><code>batches/minimax_h3_*_input.json</code></td>
+                <td>I2V / Ref2VA 既定プロンプト＆パラメータ定義（<code>duration_sec: 5</code>, <code>768x1344</code>）。</td>
+              </tr>
+              <tr>
+                <td><code>scripts/stage_minimax_h3.sh</code></td>
+                <td>Hugging Face（<code>Comfy-Org/MiniMax-H3</code>）から Drive へのモデル事前配置スクリプト。</td>
+              </tr>
+              <tr>
+                <td><code>scripts/setup.sh</code></td>
+                <td>CLI 実行時に VM 上で ComfyUI / 依存 / リンクを構築する汎用スクリプト。</td>
+              </tr>
+              <tr>
+                <td><code>tests/test_notebook_flow.py</code></td>
+                <td>Colab サンドボックスを用いたノートブック＆マニフェスト検証テスト（17 ケース）。</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- 5. 優先順位と自動検出ルール -->
+    <section id="sec-priority">
+      <h2>5. 設定・プロンプト・画像の解決優先順位</h2>
+      <div class="grid-3">
+        <div class="card">
+          <div class="card-title"><span>A. プロンプト解決順（1→8）</span></div>
+          <ol style="padding-left:18px; margin:6px 0; font-size:0.88rem;">
+            <li>セル 3 <code>PROMPT_OVERRIDE</code></li>
+            <li>セル 3 <code>PROMPT_FILE</code>（<code>prompts/</code> 等を検索）</li>
+            <li>Drive <code>prompts/active.txt</code></li>
+            <li>Drive <code>input/prompt.txt</code>（従来互換）</li>
+            <li>Drive <code>prompts/</code> 内の最新更新カスタム <code>.txt</code></li>
+            <li>Drive <code>input/*_input.json</code>（破損時スキップ）</li>
+            <li>Drive <code>prompts/{mode}_default.txt</code></li>
+            <li><code>batches/</code>（Drive 優先 → GitHub）</li>
+          </ol>
+        </div>
+        <div class="card">
+          <div class="card-title"><span>B. 画像自動検出ルール（<code>input/</code>）</span></div>
+          <ul style="font-size:0.88rem;">
+            <li>上書き順：<code>*_OVERRIDE</code> → Drive JSON → 更新日時最新自動検出 → 実在テンプレート</li>
+            <li><strong>CharProfile</strong>：<code>charprofile</code>/<code>profile</code>/<code>sheet</code>/<code>character</code>/<code>char</code>、または衣装・背景以外の最新画像</li>
+            <li><strong>衣装（任意）</strong>：<code>costume</code>/<code>outfit</code>/<code>cloth</code>/<code>dress</code>/<code>wear</code> 等、または <code>input/costume/</code> 配下</li>
+            <li><strong>背景（任意）</strong>：<code>bg</code>（単語境界）/<code>background</code>/<code>scene</code>/<code>room</code>/<code>stage</code> 等、または <code>input/background/</code> 配下</li>
+          </ul>
+        </div>
+        <div class="card">
+          <div class="card-title"><span>C. ワークフロー / 設定ファイル順</span></div>
+          <ol style="padding-left:18px; margin:6px 0; font-size:0.88rem;">
+            <li>Drive <code>MyDrive/ComfyUI/workflows/minimax_h3/</code> または <code>workflows/</code>（<code>batches/</code> は <code>MyDrive/ComfyUI/batches/</code>）<br><span style="color:var(--warn)">※ 使用時は [WARN] 表示、破損/空時はスキップ</span></li>
+            <li>GitHub <code>develop</code> ブランチ</li>
+            <li>GitHub <code>feat/minimax-h3-ref2va-charprofile</code></li>
+          </ol>
+        </div>
+      </div>
+    </section>
+
+    <!-- 6. ワークフローノード・モデル一覧 -->
+    <section id="sec-workflow-nodes">
+      <h2>6. モデル資産 &amp; ワークフロー内部ノード対応表</h2>
+      <h3>A. Drive 配置モデル資産（Hugging Face <code>Comfy-Org/MiniMax-H3</code> &amp; Civitai）</h3>
+      <table>
+        <thead>
+          <tr><th>種別</th><th>Drive 相対パス</th><th>最小検証サイズ / 用途</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Text Encoder (共通)</td><td><code>models/text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors</code></td><td>&ge; 15 GB（15.69 GB 級）</td></tr>
+          <tr><td>Video VAE (共通)</td><td><code>models/vae/minimax_h3_video_vae_int8_convrot.safetensors</code></td><td>&ge; 2.7 GB（2.81 GB 級）</td></tr>
+          <tr><td>Audio VAE (共通)</td><td><code>models/vae/minimax_h3_audio_vae_fp32.safetensors</code></td><td>&ge; 550 MB（605 MB 級）</td></tr>
+          <tr><td>I2V Diffusion (I2V)</td><td><code>models/diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors</code></td><td>&ge; 20 GB（20.97 GB 級）</td></tr>
+          <tr><td>I2V Turbo LoRA (I2V)</td><td><code>models/loras/minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors</code></td><td>&ge; 1.9 GB（1.96 GB 級 / 8step）</td></tr>
+          <tr><td>Ref2VA Diffusion (Ref2VA)</td><td><code>models/diffusion_models/minimax_h3_ref2va_pruned_int8_convrot.safetensors</code></td><td>&ge; 20 GB（<code>--with-ref2va</code> で配置）</td></tr>
+          <tr><td>Ref2VA Turbo LoRA (Ref2VA)</td><td><code>models/loras/minimax_h3_ref2v_turbo_4step_v0.1_comfyui_bf16.safetensors</code></td><td>&ge; 1.9 GB（<code>--with-ref2va</code> で配置 / 4step）</td></tr>
+          <tr><td>追加 LoRA（任意・Civitai）</td><td><code>models/loras/H3_VBVR_Pro-V2.safetensors</code> / <code>H3_DR34ML4Y_P1.safetensors</code></td><td>ver <code>3449495</code> / <code>3405852</code>（要 <code>CIVITAI_TOKEN</code>）</td></tr>
+        </tbody>
+      </table>
+
+      <h3>B. 主要ノード ID マッピング（GUI 注入・<code>model_manifest.template.json</code> 対応）</h3>
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-title"><span>I2V（<code>video_minimax_h3_i2v.json</code>）</span></div>
+          <table>
+            <thead><tr><th>論理キー</th><th>Node ID / Type</th><th>API 入力キー</th></tr></thead>
+            <tbody>
+              <tr><td><code>prompt</code></td><td><code>173</code> (<code>PrimitiveStringMultiline</code>)</td><td><code>value</code></td></tr>
+              <tr><td><code>duration_sec</code></td><td><code>132</code> (<code>PrimitiveFloat</code>)</td><td><code>value</code></td></tr>
+              <tr><td><code>seed</code></td><td><code>154</code> (<code>RandomNoise</code>)</td><td><code>noise_seed</code></td></tr>
+              <tr><td><code>output_prefix</code></td><td><code>119</code> (<code>VHS_VideoCombine</code>)</td><td><code>filename_prefix</code></td></tr>
+              <tr><td><code>first_frame</code></td><td><code>182</code> (<code>LoadImage</code>)</td><td><code>image</code></td></tr>
+              <tr><td>(参考) LoRA</td><td><code>158</code> Turbo / <code>137</code> Power Lora (既定OFF)</td><td>—</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="card">
+          <div class="card-title"><span>Ref2VA（<code>video_minimax_h3_ref2va_charprofile.json</code>）</span></div>
+          <table>
+            <thead><tr><th>論理キー</th><th>Node ID / Type</th><th>API 入力キー / 備考</th></tr></thead>
+            <tbody>
+              <tr><td><code>prompt</code></td><td><code>138</code> (<code>PrimitiveStringMultiline</code>)</td><td><code>value</code> → <code>Node 136</code></td></tr>
+              <tr><td><code>duration_sec</code></td><td><code>132</code> (<code>PrimitiveFloat</code>)</td><td><code>value</code></td></tr>
+              <tr><td><code>seed</code></td><td><code>129</code> (<code>RandomNoise</code>)</td><td><code>noise_seed</code></td></tr>
+              <tr><td><code>output_prefix</code></td><td><code>174</code> (<code>VHS_VideoCombine</code>)</td><td><code>filename_prefix</code>（<code>save_metadata: False</code>）</td></tr>
+              <tr><td><code>charprofile_sheet</code></td><td><code>164</code> → <code>166</code> → <code>167</code> → <code>168..171</code></td><td><code>image</code>（Mode0/1/4 自動4面切出）</td></tr>
+              <tr><td><code>costume_image</code></td><td><code>172</code> (<code>LoadImage</code>)</td><td><code>image</code>（未配置時はスキップ）</td></tr>
+              <tr><td><code>background_image</code></td><td><code>173</code> (<code>LoadImage</code>)</td><td><code>image</code>（未配置時はスキップ）</td></tr>
+              <tr><td>Turbo切替 / LoRA</td><td><code>146/141/142/145</code> / <code>165</code> (既定OFF)</td><td>True=4step / False=20step</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- 7. 現状ステータスと次のステップ -->
+    <section id="sec-status">
+      <h2>7. 現状ステータス・検証結果と今後の流れ（Issue #4 / #8）</h2>
+      <div class="ok-box">
+        <strong>完了済み（<code>develop</code> <code>9804cd5</code> 反映済み）：</strong>
+        PR #6（Ref2VA ノートブック＆Driveプロンプト/画像自動読込）、PR #9（破損 JSON フォールバック・Drive警告・<code>batches/</code> 統一、Issue #7 クローズ）、PR #10（API 形式自動エクスポート・<code>setup.sh</code> CR 対策・マニフェスト雛形・テスト追加）がすべてマージ済み。ローカル／GitHub Actions CI（<code>ruff</code> / <code>mypy</code> / <code>pytest</code> 55件）全通過。
+      </div>
+      <h3>次に実施する実機ステップ（Issue #8 Step B）</h3>
+      <ol>
+        <li>Colab で <code>develop</code> 版 [<code>notebooks/minimax_h3_verify.ipynb</code>] を A100 起動し、Web UI を開いて Drive <code>workflows/exported/workflow_api_*.json</code> を自動生成させる（追加 LoRA を使う場合は Power Lora Loader Node <code>137</code>/<code>165</code> を合わせて確認）。</li>
+        <li>生成された <code>workflow_api_*.json</code> をリポジトリの <code>workflows/minimax_h3/</code>（および必要な Ref2VA バリアントフォルダ）へ配置し、テンプレートから <code>model_manifest.json</code> を確定する。</li>
+        <li>ローカルで <code>uv run python scripts/run_batch.py --batch batches/minimax_h3_i2v_input.json --dry-run</code>（0 CU）→ 本番 E2E 実行で無人自動生成〜自動停止・CU履歴記録を確認し、Issue #4 / #8 を完了する。</li>
+      </ol>
+    </section>
+  </div>
+</body>
+</html>
