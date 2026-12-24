@@ -50,3 +50,35 @@ def test_build_ffmpeg_upscale_cmd_and_atomic_write(tmp_path: Path, monkeypatch: 
 
     skip_res = upscale_videos.upscale_video_file(src, dst, ffmpeg_bin="ffmpeg")
     assert skip_res["status"] == "skipped"
+
+
+def test_build_realesrgan_cmds_and_missing_binary(tmp_path: Path) -> None:
+    src = tmp_path / "in.mp4"
+    src.write_bytes(b"SRC")
+    frames_in = tmp_path / "in_f"
+    frames_out = tmp_path / "out_f"
+    dst = tmp_path / "out.mp4"
+
+    ext_cmd, esr_cmd, enc_cmd = upscale_videos.build_realesrgan_cmds(
+        src,
+        frames_in,
+        frames_out,
+        dst,
+        model_name="realesrgan-x4plus-anime",
+        scale=2,
+        fps="24/1",
+    )
+    assert ext_cmd[0] == "ffmpeg"
+    assert esr_cmd[0] == "realesrgan-ncnn-vulkan"
+    assert "realesrgan-x4plus-anime" in esr_cmd
+    assert "24/1" in enc_cmd
+    assert "scale=1080:1920:flags=lanczos" in enc_cmd
+
+    with pytest.raises(RuntimeError, match="realesrgan-ncnn-vulkan"):
+        upscale_videos.upscale_video_file(
+            src,
+            dst,
+            ffmpeg_bin="ffmpeg",
+            engine="realesrgan",
+            realesrgan_bin=None,
+        )
