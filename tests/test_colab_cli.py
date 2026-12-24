@@ -497,10 +497,10 @@ def test_open_ssh_transport_hf_mode_and_download_outputs(tmp_path: Path, monkeyp
             b"models/a.safetensors\thttps://huggingface.co/org/repo/resolve/main/a.safetensors\t1024\n"
         )
 
-    # download_outputs: 正常ファイルのみ抽出し ../evil.mp4 は拒否すること
+    # download_outputs: バイナリモード (text未指定) で非UTF-8バイト列を完全保持し ../evil.mp4 は拒否すること
+    ok_bytes = b"\x00\x00\x00\x18ftypmp42\x80\xff\xfe\x00\r\nVIDEO"
     tar_buf = io.BytesIO()
     with tarfile.open(fileobj=tar_buf, mode="w") as tf:
-        ok_bytes = b"VIDEO"
         ok_info = tarfile.TarInfo(name="sub/out.mp4")
         ok_info.size = len(ok_bytes)
         tf.addfile(ok_info, io.BytesIO(ok_bytes))
@@ -509,12 +509,17 @@ def test_open_ssh_transport_hf_mode_and_download_outputs(tmp_path: Path, monkeyp
         bad_info.size = len(bad_bytes)
         tf.addfile(bad_info, io.BytesIO(bad_bytes))
 
-    monkeypatch.setattr(
-        "colab_cli_comfyui_runner.colab_cli.subprocess.run",
-        lambda cmd, **_kw: subprocess.CompletedProcess(args=cmd, returncode=0, stdout=tar_buf.getvalue(), stderr=b""),
-    )
+    dl_kwargs: list[dict[str, Any]] = []
+
+    def _run_dl(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[Any]:
+        dl_kwargs.append(kwargs)
+        return subprocess.CompletedProcess(args=cmd, returncode=0, stdout=tar_buf.getvalue(), stderr=b"")
+
+    monkeypatch.setattr("colab_cli_comfyui_runner.colab_cli.subprocess.run", _run_dl)
     out_dir = tmp_path / "outputs"
     count = transport.download_outputs("ccr-hf", key, local_output_dir=out_dir)
     assert count == 1
-    assert (out_dir / "sub" / "out.mp4").read_bytes() == b"VIDEO"
+    assert not dl_kwargs[0].get("text")
+    assert "encoding" not in dl_kwargs[0]
+    assert (out_dir / "sub" / "out.mp4").read_bytes() == ok_bytes
     assert not (tmp_path / "evil.mp4").exists()

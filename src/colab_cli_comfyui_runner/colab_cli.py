@@ -783,6 +783,7 @@ class OpenSshTransport:
         *,
         timeout_sec: int,
         input_bytes: bytes | None = None,
+        binary_output: bool = False,
     ) -> subprocess.CompletedProcess[Any]:
         """SSH / SCP コマンドを実行し、HTTP 429 時は `--force` 付きで待機リトライする。"""
         run_kwargs: dict[str, Any] = {
@@ -792,7 +793,7 @@ class OpenSshTransport:
         }
         if input_bytes is not None:
             run_kwargs["input"] = input_bytes
-        else:
+        elif not binary_output:
             run_kwargs["text"] = True
             run_kwargs["encoding"] = "utf-8"
             run_kwargs["errors"] = "replace"
@@ -1104,6 +1105,7 @@ class OpenSshTransport:
                     remote_cmd,
                 ],
                 timeout_sec=timeout_sec,
+                binary_output=True,
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise SetupComfyError(f"出力動画のSSH回収に失敗・タイムアウトしました: {exc}") from exc
@@ -1111,7 +1113,9 @@ class OpenSshTransport:
             stderr_text = self._decode_stderr(proc.stderr).strip()
             raise SetupComfyError(f"出力動画のSSH回収エラー (code={proc.returncode}): {stderr_text}")
 
-        raw_tar = proc.stdout if isinstance(proc.stdout, bytes) else (proc.stdout or "").encode("utf-8")
+        if not isinstance(proc.stdout, bytes):
+            raise SetupComfyError("出力動画のSSH回収結果がバイナリではありません。")
+        raw_tar = proc.stdout
         if not raw_tar:
             return 0
 
@@ -1127,7 +1131,11 @@ class OpenSshTransport:
                 target.parent.mkdir(parents=True, exist_ok=True)
                 extracted = tf.extractfile(member)
                 if extracted is not None:
-                    target.write_bytes(extracted.read())
+                    data = extracted.read()
+                    tmp_target = target.with_name(f"{target.name}.part")
+                    tmp_target.write_bytes(data)
+                    os.replace(tmp_target, target)
+                    logger.info("出力回収: %s (%d bytes)", member.name, len(data))
                     extracted_count += 1
         return extracted_count
 
