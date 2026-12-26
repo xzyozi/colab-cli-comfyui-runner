@@ -63,6 +63,7 @@ def load_default_runner_dir(*, config_path: Path = LOCAL_CONFIG_PATH, base_dir: 
         except (OSError, json.JSONDecodeError):
             logger.warning("local_config.json の読み込みに失敗しました: %s", config_path)
     candidates = (
+        base_dir.parent,
         Path.cwd(),
         base_dir,
         base_dir.parent / "colab-cli-comfyui-runner",
@@ -210,7 +211,9 @@ def list_execution_logs(runner_dir: Path, *, limit: int = 10) -> list[dict[str, 
                 "status": raw.get("status"),
                 "started_at": raw.get("started_at"),
                 "ended_at": raw.get("ended_at"),
-                "updated_at": datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc).astimezone().isoformat(timespec="seconds"),
+                "updated_at": datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc)
+                .astimezone()
+                .isoformat(timespec="seconds"),
                 "cu_before": cu_before,
                 "cu_after": cu_after,
                 "cu_consumed": cu_consumed,
@@ -564,7 +567,10 @@ class LocalServerHandler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         if parsed.path in {"/", "/video_prompt_saver.html"}:
             if not HTML_PATH.is_file():
-                self._send_json({"ok": False, "error": "video_prompt_saver.html が見つかりません。"}, HTTPStatus.NOT_FOUND)
+                self._send_json(
+                    {"ok": False, "error": "video_prompt_saver.html が見つかりません。"},
+                    HTTPStatus.NOT_FOUND,
+                )
                 return
             html = HTML_PATH.read_bytes()
             self.send_response(HTTPStatus.OK)

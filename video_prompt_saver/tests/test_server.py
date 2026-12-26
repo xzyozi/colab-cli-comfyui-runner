@@ -110,6 +110,15 @@ class VideoPromptSaverServerTest(unittest.TestCase):
             found = server.load_default_runner_dir(config_path=missing_cfg, base_dir=fake_base)
             self.assertEqual(found, str(fake_runner.resolve()))
 
+    def test_load_default_runner_dir_embedded_parent(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_runner = self._make_fake_runner(Path(tmp) / "colab-cli-comfyui-runner")
+            fake_base = fake_runner / "video_prompt_saver"
+            fake_base.mkdir(parents=True)
+            missing_cfg = fake_runner / "no_local_config.json"
+            found = server.load_default_runner_dir(config_path=missing_cfg, base_dir=fake_base)
+            self.assertEqual(found, str(fake_runner.resolve()))
+
     def test_get_live_status_running_and_completed(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             runner = self._make_fake_runner(Path(tmp))
