@@ -406,7 +406,9 @@ def get_live_status(
             end_ref = (
                 datetime.now(timezone.utc)
                 if is_running
-                else datetime.fromisoformat(str(latest["ended_at"])) if latest and latest.get("ended_at") else None
+                else datetime.fromisoformat(str(latest["ended_at"]))
+                if latest and latest.get("ended_at")
+                else None
             )
             if end_ref is not None:
                 if end_ref.tzinfo is None:
