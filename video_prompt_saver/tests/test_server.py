@@ -1,0 +1,218 @@
+"""server.py の単体テスト（標準ライブラリ unittest）。"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import tempfile
+import unittest
+
+import server
+
+
+class VideoPromptSaverServerTest(unittest.TestCase):
+    def _make_fake_runner(self, root: Path) -> Path:
+        (root / "scripts").mkdir(parents=True)
+        (root / "scripts" / "run_batch.py").write_text("# stub\n", encoding="utf-8")
+        return root
+
+    def test_save_batch_json_valid_and_rejects_traversal(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            runner = self._make_fake_runner(Path(tmp))
+            batch = {
+                "schema_version": "1.0",
+                "batch_id": "test_batch_01",
+                "model_name": "minimax_h3",
+                "jobs": [{"job_id": "j1", "prompt": "hello"}],
+            }
+            batch_id, saved_path = server.save_batch_json(runner, batch)
+            self.assertEqual(batch_id, "test_batch_01")
+            self.assertTrue(saved_path.is_file())
+            self.assertEqual(saved_path.parent, (runner / "tmp_script").resolve())
+
+            with self.assertRaises(ValueError):
+                server.save_batch_json(runner, {**batch, "batch_id": "../evil"})
+            with self.assertRaises(ValueError):
+                server.save_batch_json(runner, {**batch, "schema_version": "9.9"})
+            with self.assertRaises(ValueError):
+                server.save_batch_json(runner, {**batch, "jobs": []})
+
+    def test_build_launch_ps1_quotes_and_rejects_injection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            runner = self._make_fake_runner(Path(tmp))
+            batch_path = runner / "tmp_script" / "ok_01.json"
+            batch_path.parent.mkdir(parents=True)
+            batch_path.write_text("{}", encoding="utf-8")
+
+            script = server.build_launch_ps1(runner, batch_path, vm_profiles="A100,G4,L4")
+            self.assertIn("--vm-profiles $VmProfiles", script)
+            self.assertIn("--storage-mode $StorageMode", script)
+            self.assertIn("tmp_script/ok_01.json", script)
+
+            hf_script = server.build_launch_ps1(
+                runner,
+                batch_path,
+                vm_profiles="L4,A100",
+                storage_mode="hf",
+                retry_forever=True,
+                vm_retry_interval_sec=180,
+                output_dir=str(runner / "out"),
+            )
+            self.assertIn("'hf'", hf_script)
+            self.assertIn("--retry-forever --vm-retry-interval-sec 180", hf_script)
+            self.assertIn("--output-dir $OutputDir", hf_script)
+
+            with self.assertRaises(ValueError):
+                server.build_launch_ps1(runner, batch_path, vm_profiles="A100; Remove-Item x")
+            with self.assertRaises(ValueError):
+                server.build_launch_ps1(runner, batch_path, storage_mode="invalid")
+
+    def test_list_execution_logs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            runner = self._make_fake_runner(Path(tmp))
+            logs_dir = runner / "logs"
+            logs_dir.mkdir()
+            log_payload = {
+                "execution_id": "exec-1",
+                "batch_id": "b1",
+                "status": "completed",
+                "started_at": "2026-12-22T10:00:00+09:00",
+                "ended_at": "2026-12-22T10:30:00+09:00",
+                "cu_before": 730.0,
+                "cu_after": 728.5,
+                "jobs": [
+                    {"job_id": "j1", "status": "succeeded", "elapsed_sec": 900.0},
+                    {"job_id": "j2", "status": "failed", "elapsed_sec": 120.0, "error_code": "ERR-JOB"},
+                ],
+            }
+            (logs_dir / "batch_b1_exec-1.json").write_text(json.dumps(log_payload), encoding="utf-8")
+            (logs_dir / "batch_broken.json").write_text("{broken", encoding="utf-8")
+
+            entries = server.list_execution_logs(runner, limit=5)
+            self.assertEqual(len(entries), 1)
+            self.assertEqual(entries[0]["cu_consumed"], 1.5)
+            self.assertEqual(entries[0]["succeeded_count"], 1)
+            self.assertEqual(entries[0]["failed_count"], 1)
+
+    def test_load_default_runner_dir_from_local_config(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "local_config.json"
+            cfg.write_text(json.dumps({"runner_dir": "C:\\dummy\\runner"}), encoding="utf-8")
+            self.assertEqual(server.load_default_runner_dir(config_path=cfg), "C:\\dummy\\runner")
+
+    def test_load_default_runner_dir_dynamic_relative_discovery(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_base = root / "code tmp" / "video_prompt_saver"
+            fake_base.mkdir(parents=True)
+            fake_runner = self._make_fake_runner(root / "python" / "colab-cli-comfyui-runner")
+            missing_cfg = root / "no_local_config.json"
+            found = server.load_default_runner_dir(config_path=missing_cfg, base_dir=fake_base)
+            self.assertEqual(found, str(fake_runner.resolve()))
+
+    def test_load_default_runner_dir_embedded_parent(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_runner = self._make_fake_runner(Path(tmp) / "colab-cli-comfyui-runner")
+            fake_base = fake_runner / "video_prompt_saver"
+            fake_base.mkdir(parents=True)
+            missing_cfg = fake_runner / "no_local_config.json"
+            found = server.load_default_runner_dir(config_path=missing_cfg, base_dir=fake_base)
+            self.assertEqual(found, str(fake_runner.resolve()))
+
+    def test_get_live_status_running_and_completed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            runner = self._make_fake_runner(Path(tmp))
+            (runner / "state").mkdir()
+            (runner / "logs").mkdir()
+            (runner / "state" / "active_batch.lock").write_text(
+                json.dumps(
+                    {
+                        "batch_id": "b_live",
+                        "session_name": "ccr-live",
+                        "acquired_at": "2026-12-22T13:00:00+09:00",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (runner / "logs" / "batch_b_live_1.json").write_text(
+                json.dumps(
+                    {
+                        "execution_id": "1",
+                        "batch_id": "b_live",
+                        "status": "vm_provisioning",
+                        "started_at": "2026-12-22T13:00:00+09:00",
+                        "cu_before": 726.65,
+                        "jobs": [{"job_id": "j1", "status": "pending"}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            st = server.get_live_status(
+                runner,
+                active_command_getter=lambda: "colab new -s ccr-live --gpu G4",
+                pid_alive_checker=lambda _pid: True,
+            )
+            self.assertEqual(st["state"], "running")
+            self.assertTrue(st["is_running"])
+            self.assertFalse(st["can_launch"])
+            self.assertEqual(st["phase"], "vm_provisioning")
+            self.assertEqual(st["active_command"], "colab new -s ccr-live --gpu G4")
+            self.assertEqual(st["job_count"], 1)
+
+    def test_get_live_status_detects_stale_lock_and_clears_safely(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            runner = self._make_fake_runner(Path(tmp))
+            (runner / "state").mkdir()
+            (runner / "logs").mkdir()
+            lock_path = runner / "state" / "active_batch.lock"
+            lock_path.write_text(
+                json.dumps(
+                    {
+                        "batch_id": "b_stale",
+                        "pid": 99999,
+                        "session_name": "ccr-stale",
+                        "acquired_at": "2026-12-22T14:10:00+09:00",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            st = server.get_live_status(
+                runner,
+                active_command_getter=lambda: None,
+                pid_alive_checker=lambda _pid: False,
+            )
+            self.assertEqual(st["state"], "stale_lock")
+            self.assertFalse(st["is_running"])
+            self.assertTrue(st["has_stale_lock"])
+            self.assertFalse(st["can_launch"])
+            self.assertEqual(st["lock_pid"], 99999)
+            self.assertFalse(st["lock_pid_alive"])
+
+            with self.assertRaises(RuntimeError):
+                server.clear_stale_lock(
+                    runner,
+                    active_command_getter=lambda: None,
+                    pid_alive_checker=lambda _pid: False,
+                    sessions_checker=lambda: ["ccr-stale"],
+                )
+            self.assertTrue(lock_path.is_file())
+
+            cleared = server.clear_stale_lock(
+                runner,
+                active_command_getter=lambda: None,
+                pid_alive_checker=lambda _pid: False,
+                sessions_checker=lambda: [],
+            )
+            self.assertTrue(cleared["cleared"])
+            self.assertFalse(lock_path.is_file())
+
+    def test_build_launch_popen_kwargs_preserves_win32_console_stdin(self) -> None:
+        win_kwargs = server.build_launch_popen_kwargs(platform="win32")
+        self.assertIn("creationflags", win_kwargs)
+        self.assertNotIn("stdin", win_kwargs)
+        self.assertNotIn("stdout", win_kwargs)
+        self.assertNotIn("stderr", win_kwargs)
+
+
+if __name__ == "__main__":
+    unittest.main()

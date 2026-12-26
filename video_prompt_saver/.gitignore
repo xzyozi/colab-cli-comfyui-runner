@@ -1,0 +1,11 @@
+# Python cache
+__pycache__/
+*.pyc
+
+# Data & local files
+local_config.json
+data/prompts.json
+data/videos/*
+!data/videos/.gitkeep
+data/prompts/*
+!data/prompts/.gitkeep
