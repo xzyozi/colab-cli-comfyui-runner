@@ -213,6 +213,100 @@ class VideoPromptSaverServerTest(unittest.TestCase):
         self.assertNotIn("stdout", win_kwargs)
         self.assertNotIn("stderr", win_kwargs)
 
+    def _make_batch(self, batch_id: str) -> dict[str, object]:
+        return {
+            "schema_version": "1.0",
+            "batch_id": batch_id,
+            "model_name": "minimax_h3",
+            "jobs": [{"job_id": "j1", "prompt": "hello"}],
+        }
+
+    def test_queue_enqueue_while_busy_persist_and_reorder(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runner = self._make_fake_runner(root / "runner")
+            qpath = root / "queue.json"
+            launched: list[str] = []
+
+            qm = server.QueueManager(
+                queue_path=qpath,
+                status_getter=lambda _r: {"is_running": True, "can_launch": False, "phase": "vm_provisioning"},
+                logs_getter=lambda _r, limit=10: [],
+                launcher=lambda _r, bp, **_kw: (launched.append(bp.name), bp.with_suffix(".launch.ps1"))[1],
+            )
+            item1 = qm.enqueue(runner, self._make_batch("b_01"))
+            item2 = qm.enqueue(runner, self._make_batch("b_02"))
+            item3 = qm.enqueue(runner, self._make_batch("b_03"), position="head")
+            self.assertEqual([i["batch_id"] for i in qm.get_snapshot()["items"]], ["b_03", "b_01", "b_02"])
+
+            # 接続待ち・実行中でも tick は起動せずキューを保持する
+            snap = qm.tick()
+            self.assertEqual(launched, [])
+            self.assertEqual(snap["counts"]["queued"], 3)
+
+            # 並び替え・キャンセル・再読み込み永続化
+            qm.reorder(item2["id"], "up")
+            self.assertEqual([i["batch_id"] for i in qm.get_snapshot()["items"]], ["b_03", "b_02", "b_01"])
+            qm.cancel(item1["id"])
+            self.assertEqual(qm.get_snapshot()["counts"]["cancelled"], 1)
+
+            qm_reloaded = server.QueueManager(queue_path=qpath)
+            self.assertEqual([i["id"] for i in qm_reloaded.get_snapshot()["items"]], [item3["id"], item2["id"], item1["id"]])
+
+    def test_queue_dispatch_completion_and_on_failure_pause(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runner = self._make_fake_runner(root / "runner")
+            qpath = root / "queue.json"
+            state = {"is_running": False, "can_launch": True, "phase": "idle", "state": "idle"}
+            logs: list[dict[str, object]] = []
+            launched: list[str] = []
+
+            qm = server.QueueManager(
+                queue_path=qpath,
+                status_getter=lambda _r: dict(state),
+                logs_getter=lambda _r, limit=10: list(logs),
+                launcher=lambda _r, bp, **_kw: (launched.append(bp.stem), bp.with_suffix(".launch.ps1"))[1],
+            )
+            qm.update_settings({"on_failure": "pause", "max_queue_items": 5, "default_vm_profiles": "L4,A100"})
+            item1 = qm.enqueue(runner, self._make_batch("b_fail"))
+            qm.enqueue(runner, self._make_batch("b_next"))
+
+            # 先頭が起動し waiting_connection になる
+            snap = qm.tick()
+            self.assertEqual(launched, ["b_fail"])
+            self.assertEqual(snap["items"][0]["status"], "waiting_connection")
+
+            # ログが aborted で終了すると failed になり on_failure=pause で一時停止
+            logs.append({"batch_id": "b_fail", "status": "aborted", "succeeded_count": 0, "job_count": 1})
+            snap = qm.tick()
+            self.assertEqual(snap["items"][0]["status"], "failed")
+            self.assertTrue(snap["paused"])
+
+            # 再投入して再開すると待機に戻り、b_next が起動可能になる
+            qm.retry(item1["id"])
+            qm.set_paused(False)
+            logs.clear()
+            snap = qm.tick()
+            self.assertEqual(launched, ["b_fail", "b_next"])
+            self.assertEqual(snap["items"][0]["status"], "waiting_connection")
+
+    def test_queue_settings_validation_and_limit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runner = self._make_fake_runner(root / "runner")
+            qm = server.QueueManager(queue_path=root / "queue.json")
+            qm.update_settings({"max_queue_items": 1, "default_storage_mode": "hf"})
+            qm.enqueue(runner, self._make_batch("b_one"))
+            with self.assertRaises(ValueError):
+                qm.enqueue(runner, self._make_batch("b_two"))
+            with self.assertRaises(ValueError):
+                qm.update_settings({"on_failure": "invalid"})
+            with self.assertRaises(ValueError):
+                qm.update_settings({"max_queue_items": 0})
+            with self.assertRaises(ValueError):
+                qm.update_settings({"default_vm_profiles": "A100; whoami"})
+
 
 if __name__ == "__main__":
     unittest.main()

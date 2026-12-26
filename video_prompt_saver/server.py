@@ -20,6 +20,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 import webbrowser
@@ -27,11 +28,28 @@ import webbrowser
 BASE_DIR = Path(__file__).resolve().parent
 HTML_PATH = BASE_DIR / "video_prompt_saver.html"
 LOCAL_CONFIG_PATH = BASE_DIR / "local_config.json"
+DEFAULT_QUEUE_PATH = BASE_DIR / "data" / "queue.json"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8787
 
 _ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _VM_PROFILES_RE = re.compile(r"^[A-Za-z0-9_:, -]{0,80}$")
+
+DEFAULT_QUEUE_SETTINGS: dict[str, Any] = {
+    "auto_dispatch": True,
+    "paused": False,
+    "max_queue_items": 50,
+    "on_failure": "continue",
+    "poll_interval_sec": 10,
+    "default_vm_profiles": "",
+    "default_storage_mode": "drive",
+    "default_retry_forever": False,
+    "default_vm_retry_interval_sec": 300,
+    "default_output_dir": "",
+}
+
+_ACTIVE_QUEUE_STATUSES = frozenset({"waiting_connection", "running"})
+_WAITING_PHASES = frozenset({"starting", "initialized", "preflight_checked", "vm_provisioning"})
 
 logger = logging.getLogger("video_prompt_saver.server")
 
@@ -526,6 +544,439 @@ def _is_allowed_origin(origin: str | None) -> str | None:
     return None
 
 
+def _now_iso() -> str:
+    return datetime.now(tz=timezone.utc).astimezone().isoformat(timespec="seconds")
+
+
+def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_suffix(path.suffix + ".tmp")
+    tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp_path, path)
+
+
+def _validate_queue_settings_patch(patch: Any, current: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(patch, dict):
+        raise ValueError("settings は JSON オブジェクトで指定してください。")
+    updated = dict(current)
+    if "auto_dispatch" in patch:
+        updated["auto_dispatch"] = bool(patch["auto_dispatch"])
+    if "paused" in patch:
+        updated["paused"] = bool(patch["paused"])
+    if "max_queue_items" in patch:
+        val = patch["max_queue_items"]
+        if isinstance(val, bool) or not isinstance(val, int) or not (1 <= val <= 500):
+            raise ValueError("max_queue_items は 1〜500 の整数で指定してください。")
+        updated["max_queue_items"] = val
+    if "on_failure" in patch:
+        val = str(patch["on_failure"]).strip().lower()
+        if val not in {"continue", "pause"}:
+            raise ValueError("on_failure は 'continue' または 'pause' を指定してください。")
+        updated["on_failure"] = val
+    if "poll_interval_sec" in patch:
+        val = patch["poll_interval_sec"]
+        if isinstance(val, bool) or not isinstance(val, int) or not (3 <= val <= 120):
+            raise ValueError("poll_interval_sec は 3〜120 の整数で指定してください。")
+        updated["poll_interval_sec"] = val
+    if "default_vm_profiles" in patch:
+        val = str(patch["default_vm_profiles"] or "").strip()
+        if val and not _VM_PROFILES_RE.match(val):
+            raise ValueError(f"default_vm_profiles に許可されていない文字が含まれています: {val!r}")
+        updated["default_vm_profiles"] = val
+    if "default_storage_mode" in patch:
+        val = str(patch["default_storage_mode"] or "drive").strip().lower()
+        if val not in {"drive", "hf"}:
+            raise ValueError("default_storage_mode は 'drive' または 'hf' を指定してください。")
+        updated["default_storage_mode"] = val
+    if "default_retry_forever" in patch:
+        updated["default_retry_forever"] = bool(patch["default_retry_forever"])
+    if "default_vm_retry_interval_sec" in patch:
+        val = patch["default_vm_retry_interval_sec"]
+        if isinstance(val, bool) or not isinstance(val, int) or not (10 <= val <= 1800):
+            raise ValueError("default_vm_retry_interval_sec は 10〜1800 の整数で指定してください。")
+        updated["default_vm_retry_interval_sec"] = val
+    if "default_output_dir" in patch:
+        updated["default_output_dir"] = str(patch["default_output_dir"] or "").strip().strip('"').strip("'").strip()
+    return updated
+
+
+class QueueManager:
+    """ComfyUIライクな永続キューおよび直列ディスパッチャ。"""
+
+    def __init__(
+        self,
+        queue_path: Path = DEFAULT_QUEUE_PATH,
+        *,
+        status_getter: Any = get_live_status,
+        logs_getter: Any = list_execution_logs,
+        launcher: Any = None,
+    ) -> None:
+        self._path = queue_path
+        self._lock = threading.RLock()
+        self._status_getter = status_getter
+        self._logs_getter = logs_getter
+        self._launcher = launcher or self._default_launcher
+        self._settings: dict[str, Any] = dict(DEFAULT_QUEUE_SETTINGS)
+        self._items: list[dict[str, Any]] = []
+        self._seq = 1
+        self._load()
+
+    def _load(self) -> None:
+        with self._lock:
+            if not self._path.is_file():
+                return
+            try:
+                raw = json.loads(self._path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                logger.warning("queue.json の読み込みに失敗したため既定状態で初期化します: %s", self._path)
+                return
+            if not isinstance(raw, dict):
+                return
+            raw_settings = raw.get("settings")
+            if isinstance(raw_settings, dict):
+                merged = dict(DEFAULT_QUEUE_SETTINGS)
+                try:
+                    merged = _validate_queue_settings_patch(raw_settings, merged)
+                except ValueError:
+                    merged = dict(DEFAULT_QUEUE_SETTINGS)
+                self._settings = merged
+            raw_items = raw.get("items")
+            if isinstance(raw_items, list):
+                self._items = [i for i in raw_items if isinstance(i, dict) and isinstance(i.get("id"), str)]
+            raw_seq = raw.get("seq")
+            if isinstance(raw_seq, int) and raw_seq >= 1:
+                self._seq = raw_seq
+
+    def _save(self) -> None:
+        _atomic_write_json(
+            self._path,
+            {
+                "schema_version": "1.0",
+                "updated_at": _now_iso(),
+                "seq": self._seq,
+                "settings": self._settings,
+                "items": self._items,
+            },
+        )
+
+    @staticmethod
+    def _default_launcher(
+        runner_dir: Path,
+        batch_path: Path,
+        *,
+        vm_profiles: str,
+        storage_mode: str,
+        retry_forever: bool,
+        vm_retry_interval_sec: int,
+        output_dir: str,
+    ) -> Path:
+        ps1_content = build_launch_ps1(
+            runner_dir,
+            batch_path,
+            vm_profiles=vm_profiles,
+            storage_mode=storage_mode,
+            retry_forever=retry_forever,
+            vm_retry_interval_sec=vm_retry_interval_sec,
+            output_dir=output_dir,
+        )
+        ps1_path = batch_path.with_suffix(".launch.ps1")
+        ps1_path.write_text(ps1_content, encoding="utf-8-sig")
+        pwsh_bin = _resolve_powershell_exe()
+        popen_kwargs = build_launch_popen_kwargs()
+        subprocess.Popen(
+            [pwsh_bin, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(ps1_path)],
+            **popen_kwargs,
+        )
+        return ps1_path
+
+    def get_snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            counts = {
+                "queued": 0,
+                "waiting_connection": 0,
+                "running": 0,
+                "completed": 0,
+                "failed": 0,
+                "cancelled": 0,
+            }
+            active_item_id: str | None = None
+            for item in self._items:
+                st = str(item.get("status") or "queued")
+                if st in counts:
+                    counts[st] += 1
+                if st in _ACTIVE_QUEUE_STATUSES and active_item_id is None:
+                    active_item_id = str(item.get("id"))
+            return {
+                "settings": dict(self._settings),
+                "paused": bool(self._settings.get("paused", False)),
+                "counts": counts,
+                "active_item_id": active_item_id,
+                "items": [dict(i) for i in self._items],
+            }
+
+    def enqueue(
+        self,
+        runner_dir: Path,
+        batch_obj: Any,
+        *,
+        position: str = "tail",
+        vm_profiles: str | None = None,
+        storage_mode: str | None = None,
+        retry_forever: bool | None = None,
+        vm_retry_interval_sec: int | None = None,
+        output_dir: str | None = None,
+    ) -> dict[str, Any]:
+        batch_id, batch_path = save_batch_json(runner_dir, batch_obj)
+        with self._lock:
+            queued_count = sum(1 for i in self._items if i.get("status") == "queued")
+            max_items = int(self._settings.get("max_queue_items", 50))
+            if queued_count >= max_items:
+                raise ValueError(f"キュー上限件数 ({max_items} 件) に達しているため追加できません。")
+
+            eff_vm = (
+                str(self._settings.get("default_vm_profiles", ""))
+                if vm_profiles is None or not str(vm_profiles).strip()
+                else str(vm_profiles).strip()
+            )
+            if eff_vm and not _VM_PROFILES_RE.match(eff_vm):
+                raise ValueError(f"vm_profiles に許可されていない文字が含まれています: {eff_vm!r}")
+            eff_mode = (
+                str(self._settings.get("default_storage_mode", "drive"))
+                if storage_mode is None or not str(storage_mode).strip()
+                else str(storage_mode).strip().lower()
+            )
+            if eff_mode not in {"drive", "hf"}:
+                raise ValueError("storage_mode は 'drive' または 'hf' を指定してください。")
+            eff_retry = (
+                bool(self._settings.get("default_retry_forever", False))
+                if retry_forever is None
+                else bool(retry_forever)
+            )
+            eff_interval = (
+                int(self._settings.get("default_vm_retry_interval_sec", 300))
+                if vm_retry_interval_sec is None
+                else int(vm_retry_interval_sec)
+            )
+            if eff_retry and eff_interval < 10:
+                raise ValueError("vm_retry_interval_sec は 10 秒以上で指定してください。")
+            eff_out = (
+                str(self._settings.get("default_output_dir", ""))
+                if output_dir is None or not str(output_dir).strip()
+                else str(output_dir).strip().strip('"').strip("'").strip()
+            )
+
+            item_id = f"q-{self._seq:04d}"
+            self._seq += 1
+            jobs = batch_obj.get("jobs") if isinstance(batch_obj, dict) else []
+            item: dict[str, Any] = {
+                "id": item_id,
+                "batch_id": batch_id,
+                "batch_path": str(batch_path),
+                "runner_dir": str(runner_dir.resolve()),
+                "model_name": str(batch_obj.get("model_name") or "") if isinstance(batch_obj, dict) else "",
+                "job_count": len(jobs) if isinstance(jobs, list) else 0,
+                "status": "queued",
+                "vm_profiles": eff_vm,
+                "storage_mode": eff_mode,
+                "retry_forever": eff_retry,
+                "vm_retry_interval_sec": eff_interval,
+                "output_dir": eff_out,
+                "created_at": _now_iso(),
+                "started_at": None,
+                "ended_at": None,
+                "launcher_path": None,
+                "note": "先頭へ優先追加（待機中）" if position == "head" else "待機中（順次自動開始）",
+            }
+            if position == "head":
+                first_queued = next((idx for idx, it in enumerate(self._items) if it.get("status") == "queued"), None)
+                insert_at = first_queued if first_queued is not None else 0
+                self._items.insert(insert_at, item)
+            else:
+                self._items.append(item)
+            self._save()
+            return dict(item)
+
+    def cancel(self, item_id: str) -> dict[str, Any]:
+        with self._lock:
+            item = next((i for i in self._items if i.get("id") == item_id), None)
+            if item is None:
+                raise KeyError(f"キューアイテムが見つかりません: {item_id}")
+            if item.get("status") != "queued":
+                raise ValueError("キャンセルできるのは待機中（queued）のアイテムのみです。")
+            item["status"] = "cancelled"
+            item["ended_at"] = _now_iso()
+            item["note"] = "ユーザー操作でキャンセル"
+            self._save()
+            return dict(item)
+
+    def retry(self, item_id: str) -> dict[str, Any]:
+        with self._lock:
+            item = next((i for i in self._items if i.get("id") == item_id), None)
+            if item is None:
+                raise KeyError(f"キューアイテムが見つかりません: {item_id}")
+            if item.get("status") not in {"failed", "cancelled"}:
+                raise ValueError("再投入できるのは失敗またはキャンセル済みのアイテムのみです。")
+            item["status"] = "queued"
+            item["started_at"] = None
+            item["ended_at"] = None
+            item["note"] = "再投入済み（待機中）"
+            self._items.remove(item)
+            self._items.append(item)
+            self._save()
+            return dict(item)
+
+    def reorder(self, item_id: str, direction: str) -> dict[str, Any]:
+        if direction not in {"up", "down"}:
+            raise ValueError("direction は 'up' または 'down' を指定してください。")
+        with self._lock:
+            queued_idxs = [idx for idx, it in enumerate(self._items) if it.get("status") == "queued"]
+            cur_pos = next((p for p, idx in enumerate(queued_idxs) if self._items[idx].get("id") == item_id), None)
+            if cur_pos is None:
+                raise ValueError("並び替えできるのは待機中（queued）のアイテムのみです。")
+            target_pos = cur_pos - 1 if direction == "up" else cur_pos + 1
+            if 0 <= target_pos < len(queued_idxs):
+                a, b = queued_idxs[cur_pos], queued_idxs[target_pos]
+                self._items[a], self._items[b] = self._items[b], self._items[a]
+                self._save()
+            return self.get_snapshot()
+
+    def clear_finished(self) -> int:
+        with self._lock:
+            before = len(self._items)
+            self._items = [i for i in self._items if i.get("status") not in {"completed", "cancelled"}]
+            removed = before - len(self._items)
+            if removed > 0:
+                self._save()
+            return removed
+
+    def set_paused(self, paused: bool) -> dict[str, Any]:
+        with self._lock:
+            self._settings["paused"] = bool(paused)
+            self._save()
+            return dict(self._settings)
+
+    def update_settings(self, patch: Any) -> dict[str, Any]:
+        with self._lock:
+            self._settings = _validate_queue_settings_patch(patch, self._settings)
+            self._save()
+            return dict(self._settings)
+
+    def tick(self) -> dict[str, Any]:
+        """キュー状態を1ステップ進める（状態同期＋待機先頭の直列ディスパッチ）。"""
+        with self._lock:
+            changed = False
+            active = next((i for i in self._items if i.get("status") in _ACTIVE_QUEUE_STATUSES), None)
+            if active is not None:
+                runner_dir = Path(str(active.get("runner_dir") or ""))
+                if runner_dir.is_dir():
+                    st = self._status_getter(runner_dir)
+                    if st.get("is_running"):
+                        phase = str(st.get("phase") or "")
+                        new_status = "waiting_connection" if phase in _WAITING_PHASES else "running"
+                        new_note = (
+                            "Colab VM 接続・確保待ち" if new_status == "waiting_connection" else f"実行中 ({phase})"
+                        )
+                        if active.get("status") != new_status or active.get("note") != new_note:
+                            active["status"] = new_status
+                            active["note"] = new_note
+                            changed = True
+                    else:
+                        logs = self._logs_getter(runner_dir, limit=10)
+                        matched = next((lg for lg in logs if lg.get("batch_id") == active.get("batch_id")), None)
+                        log_status = str(matched.get("status") or "") if matched else ""
+                        if log_status == "completed":
+                            active["status"] = "completed"
+                            active["ended_at"] = _now_iso()
+                            active["note"] = (
+                                f"完了 ({matched.get('succeeded_count', 0)}/{matched.get('job_count', 0)} 成功)"
+                            )
+                            changed = True
+                        elif log_status in {"aborted", "failed"}:
+                            active["status"] = "failed"
+                            active["ended_at"] = _now_iso()
+                            active["note"] = f"異常終了 ({log_status})"
+                            if self._settings.get("on_failure") == "pause":
+                                self._settings["paused"] = True
+                            changed = True
+                        elif st.get("state") in {"idle", "completed", "aborted"}:
+                            # 起動直後（まだロック/ログが出来る前）の誤判定を防ぐため一定時間は待機
+                            started_at = active.get("started_at")
+                            elapsed = 999.0
+                            if started_at:
+                                try:
+                                    dt = datetime.fromisoformat(str(started_at))
+                                    if dt.tzinfo is None:
+                                        dt = dt.replace(tzinfo=timezone.utc)
+                                    elapsed = (datetime.now(timezone.utc) - dt).total_seconds()
+                                except ValueError:
+                                    elapsed = 999.0
+                            if elapsed >= 20.0:
+                                active["status"] = "failed"
+                                active["ended_at"] = _now_iso()
+                                active["note"] = "実行ログが確認できないまま終了しました"
+                                if self._settings.get("on_failure") == "pause":
+                                    self._settings["paused"] = True
+                                changed = True
+                if changed:
+                    self._save()
+                return self.get_snapshot()
+
+            if not self._settings.get("auto_dispatch", True) or self._settings.get("paused", False):
+                return self.get_snapshot()
+
+            next_item = next((i for i in self._items if i.get("status") == "queued"), None)
+            if next_item is None:
+                return self.get_snapshot()
+
+            runner_dir = Path(str(next_item.get("runner_dir") or ""))
+            batch_path = Path(str(next_item.get("batch_path") or ""))
+            if not _is_valid_runner_dir(runner_dir) or not batch_path.is_file():
+                next_item["status"] = "failed"
+                next_item["ended_at"] = _now_iso()
+                next_item["note"] = "runner_dir または batch JSON が見つかりません"
+                if self._settings.get("on_failure") == "pause":
+                    self._settings["paused"] = True
+                self._save()
+                return self.get_snapshot()
+
+            st = self._status_getter(runner_dir)
+            if not st.get("can_launch", False):
+                wait_note = str(st.get("block_reason") or "別バッチ実行中のため待機中")
+                if next_item.get("note") != wait_note:
+                    next_item["note"] = wait_note
+                    self._save()
+                return self.get_snapshot()
+
+            try:
+                launcher_path = self._launcher(
+                    runner_dir,
+                    batch_path,
+                    vm_profiles=str(next_item.get("vm_profiles") or ""),
+                    storage_mode=str(next_item.get("storage_mode") or "drive"),
+                    retry_forever=bool(next_item.get("retry_forever", False)),
+                    vm_retry_interval_sec=int(next_item.get("vm_retry_interval_sec") or 300),
+                    output_dir=str(next_item.get("output_dir") or ""),
+                )
+            except (OSError, ValueError) as exc:
+                next_item["status"] = "failed"
+                next_item["ended_at"] = _now_iso()
+                next_item["note"] = f"起動失敗: {exc}"
+                if self._settings.get("on_failure") == "pause":
+                    self._settings["paused"] = True
+                self._save()
+                return self.get_snapshot()
+
+            next_item["status"] = "waiting_connection"
+            next_item["started_at"] = _now_iso()
+            next_item["launcher_path"] = str(launcher_path)
+            next_item["note"] = "起動しました（Colab VM 接続待ち）"
+            self._save()
+            return self.get_snapshot()
+
+
+_QUEUE_MANAGER = QueueManager()
+
+
 class LocalServerHandler(BaseHTTPRequestHandler):
     """Video Prompt Manager ローカル API ハンドラ。"""
 
@@ -621,14 +1072,116 @@ class LocalServerHandler(BaseHTTPRequestHandler):
             self._send_json({"ok": True, **st})
             return
 
+        if parsed.path == "/api/queue":
+            self._send_json({"ok": True, **_QUEUE_MANAGER.get_snapshot()})
+            return
+
+        if parsed.path == "/api/queue/settings":
+            self._send_json({"ok": True, "settings": _QUEUE_MANAGER.get_snapshot()["settings"]})
+            return
+
         self._send_json({"ok": False, "error": "Not found"}, HTTPStatus.NOT_FOUND)
 
     def do_POST(self) -> None:  # noqa: N802
         parsed = urlparse(self.path)
         try:
             body = self._read_json_body()
-            runner_dir = _validate_runner_dir(str(body.get("runner_dir") or ""))
         except (ValueError, json.JSONDecodeError) as exc:
+            self._send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
+            return
+
+        # --- キュー API（runner_dir 不要または任意） ---
+        if parsed.path == "/api/queue/pause":
+            settings = _QUEUE_MANAGER.set_paused(True)
+            self._send_json({"ok": True, "settings": settings, **_QUEUE_MANAGER.get_snapshot()})
+            return
+
+        if parsed.path == "/api/queue/resume":
+            settings = _QUEUE_MANAGER.set_paused(False)
+            snapshot = _QUEUE_MANAGER.tick()
+            self._send_json({"ok": True, "settings": settings, **snapshot})
+            return
+
+        if parsed.path == "/api/queue/clear-finished":
+            removed = _QUEUE_MANAGER.clear_finished()
+            self._send_json({"ok": True, "removed": removed, **_QUEUE_MANAGER.get_snapshot()})
+            return
+
+        if parsed.path == "/api/queue/settings":
+            patch = body.get("settings", body)
+            try:
+                settings = _QUEUE_MANAGER.update_settings(patch)
+            except ValueError as exc:
+                self._send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                return
+            self._send_json({"ok": True, "settings": settings, **_QUEUE_MANAGER.get_snapshot()})
+            return
+
+        if parsed.path == "/api/queue/reorder":
+            item_id = str(body.get("id") or "").strip()
+            direction = str(body.get("direction") or "").strip().lower()
+            try:
+                snapshot = _QUEUE_MANAGER.reorder(item_id, direction)
+            except ValueError as exc:
+                self._send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                return
+            self._send_json({"ok": True, **snapshot})
+            return
+
+        if parsed.path == "/api/queue/cancel":
+            item_id = str(body.get("id") or "").strip()
+            try:
+                item = _QUEUE_MANAGER.cancel(item_id)
+            except KeyError as exc:
+                self._send_json({"ok": False, "error": str(exc)}, HTTPStatus.NOT_FOUND)
+                return
+            except ValueError as exc:
+                self._send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                return
+            self._send_json({"ok": True, "item": item, **_QUEUE_MANAGER.get_snapshot()})
+            return
+
+        if parsed.path == "/api/queue/retry":
+            item_id = str(body.get("id") or "").strip()
+            try:
+                item = _QUEUE_MANAGER.retry(item_id)
+            except KeyError as exc:
+                self._send_json({"ok": False, "error": str(exc)}, HTTPStatus.NOT_FOUND)
+                return
+            except ValueError as exc:
+                self._send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                return
+            self._send_json({"ok": True, "item": item, **_QUEUE_MANAGER.get_snapshot()})
+            return
+
+        if parsed.path == "/api/queue/enqueue":
+            try:
+                runner_dir = _validate_runner_dir(str(body.get("runner_dir") or ""))
+                position = str(body.get("position") or "tail").strip().lower()
+                if position not in {"tail", "head"}:
+                    raise ValueError("position は 'tail' または 'head' を指定してください。")
+                raw_interval = body.get("vm_retry_interval_sec")
+                vm_retry_interval_sec = int(raw_interval) if raw_interval not in (None, "") else None
+                item = _QUEUE_MANAGER.enqueue(
+                    runner_dir,
+                    body.get("batch"),
+                    position=position,
+                    vm_profiles=None if body.get("vm_profiles") is None else str(body.get("vm_profiles")),
+                    storage_mode=None if body.get("storage_mode") is None else str(body.get("storage_mode")),
+                    retry_forever=None if body.get("retry_forever") is None else bool(body.get("retry_forever")),
+                    vm_retry_interval_sec=vm_retry_interval_sec,
+                    output_dir=None if body.get("output_dir") is None else str(body.get("output_dir")),
+                )
+                snapshot = _QUEUE_MANAGER.tick()
+            except ValueError as exc:
+                self._send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                return
+            self._send_json({"ok": True, "item": item, **snapshot})
+            return
+
+        try:
+            runner_dir = _validate_runner_dir(str(body.get("runner_dir") or ""))
+        except ValueError as exc:
             self._send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
             return
 
@@ -779,6 +1332,20 @@ def main(argv: list[str] | None = None) -> int:
         logger.error("セキュリティのため 127.0.0.1 または localhost のみ指定できます。")
         return 1
 
+    stop_event = threading.Event()
+
+    def _worker_loop() -> None:
+        while not stop_event.is_set():
+            try:
+                _QUEUE_MANAGER.tick()
+            except Exception:  # noqa: BLE001
+                logger.exception("キューワーカーの更新処理で例外が発生しました。")
+            poll_sec = int(_QUEUE_MANAGER.get_snapshot()["settings"].get("poll_interval_sec", 10))
+            stop_event.wait(max(3, min(poll_sec, 120)))
+
+    worker_thread = threading.Thread(target=_worker_loop, name="ccr-queue-worker", daemon=True)
+    worker_thread.start()
+
     url = f"http://{args.host}:{args.port}/"
     server = ThreadingHTTPServer((args.host, args.port), LocalServerHandler)
     logger.info("Video Prompt Manager サーバー起動: %s (停止: Ctrl+C)", url)
@@ -789,6 +1356,7 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         logger.info("サーバーを停止します。")
     finally:
+        stop_event.set()
         server.server_close()
     return 0
 

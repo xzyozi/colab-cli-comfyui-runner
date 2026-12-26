@@ -635,7 +635,7 @@
 
         // --- 6. Header ---
         const Header = ({
-            activeTab, onTabChange,
+            activeTab, onTabChange, queuePendingCount = 0,
             isConnected, onConnect, onReconnect, savedHandleAvailable,
             isDark, toggleDarkMode, searchTerm, onSearchChange,
             sortOrder, onSortChange, selectedModelFilter, onModelFilterChange,
@@ -671,6 +671,22 @@
                                     }`}
                                 >
                                     <i className="fas fa-layer-group"></i>バッチ処理
+                                </button>
+                                <button
+                                    type="button"
+                                    onClick={() => onTabChange('queue')}
+                                    className={`px-3.5 py-2 transition flex items-center gap-1.5 ${
+                                        activeTab === 'queue'
+                                            ? 'bg-emerald-600 text-white'
+                                            : 'bg-gray-50 dark:bg-gray-800 text-gray-600 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-700'
+                                    }`}
+                                >
+                                    <i className="fas fa-stream"></i>キュー
+                                    {queuePendingCount > 0 && (
+                                        <span className="ml-0.5 px-1.5 py-0.5 rounded-full text-[10px] bg-white/25 font-mono leading-none">
+                                            {queuePendingCount}
+                                        </span>
+                                    )}
                                 </button>
                             </div>
                             {activeTab === 'manage' && (
@@ -1765,7 +1781,7 @@
         };
 
         // --- 11.5 Batch Processing Screen ---
-        const BatchView = ({ items, isConnected, promptsDirHandle, onNotify }) => {
+        const BatchView = ({ items, isConnected, promptsDirHandle, onNotify, onQueueUpdated }) => {
             const [cfg, setCfg] = React.useState(() => {
                 try {
                     const saved = JSON.parse(localStorage.getItem(BATCH_CONFIG_KEY) || '{}');
@@ -2225,6 +2241,46 @@
 
             const missingLocalDir = imageNames.length > 0 && !cfg.inputDir.trim();
             const needsInputDirGuard = missingLocalDir && !allowDriveSource;
+            const [isEnqueueing, setIsEnqueueing] = React.useState(false);
+
+            const handleEnqueueBatch = async (position = 'tail') => {
+                if (needsInputDirGuard) {
+                    onNotify('ローカル画像フォルダのフルパスを入力してください（Drive 上の既存ファイルを使う場合はチェックをオン）');
+                    return;
+                }
+                if (batchPreview.jobs.length === 0) {
+                    onNotify('対象プロンプトを 1 件以上選択してください');
+                    return;
+                }
+                setIsEnqueueing(true);
+                try {
+                    const res = await fetch(`${serverUrl}/api/queue/enqueue`, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({
+                            runner_dir: cfg.runnerRepoPath.trim(),
+                            position,
+                            vm_profiles: cfg.vmProfiles.trim(),
+                            storage_mode: cfg.storageMode || 'drive',
+                            retry_forever: Boolean(cfg.retryForever),
+                            vm_retry_interval_sec: Number(cfg.vmRetryIntervalSec) || 300,
+                            output_dir: (cfg.outputDir || '').trim(),
+                            batch: makeBatchJsonObject()
+                        })
+                    });
+                    const data = await res.json();
+                    if (!res.ok || !data.ok) {
+                        onNotify(`キュー追加失敗: ${data.error || res.status}`);
+                        return;
+                    }
+                    onNotify(`キュー${position === 'head' ? '先頭' : '末尾'}に追加しました (${data.item?.batch_id || ''})`);
+                    if (onQueueUpdated) onQueueUpdated(data);
+                } catch (err) {
+                    onNotify(`通信エラー: ${err.message}`);
+                } finally {
+                    setIsEnqueueing(false);
+                }
+            };
 
             const handleLaunchBatch = async () => {
                 if (liveStatus && liveStatus.can_launch === false) {
@@ -2678,6 +2734,24 @@
                                 <div className="flex flex-wrap gap-2 pt-1">
                                     <button
                                         type="button"
+                                        onClick={() => handleEnqueueBatch('tail')}
+                                        disabled={!serverOnline || isEnqueueing || needsInputDirGuard || batchPreview.jobs.length === 0}
+                                        className="px-4 py-2 rounded-lg text-xs font-bold bg-emerald-600 hover:bg-emerald-700 text-white shadow disabled:opacity-40 flex items-center gap-1.5"
+                                        title={serverOnline ? '接続待ち・実行中でもキュー末尾に連続投入できます' : 'start_ui.ps1 経由で起動すると有効化'}
+                                    >
+                                        <i className={`fas ${isEnqueueing ? 'fa-spinner fa-spin' : 'fa-plus'}`}></i>キュー末尾に追加
+                                    </button>
+                                    <button
+                                        type="button"
+                                        onClick={() => handleEnqueueBatch('head')}
+                                        disabled={!serverOnline || isEnqueueing || needsInputDirGuard || batchPreview.jobs.length === 0}
+                                        className="px-4 py-2 rounded-lg text-xs font-bold bg-indigo-600 hover:bg-indigo-700 text-white shadow disabled:opacity-40 flex items-center gap-1.5"
+                                        title={serverOnline ? '待機キューの先頭に優先投入します' : 'start_ui.ps1 経由で起動すると有効化'}
+                                    >
+                                        <i className="fas fa-level-up-alt"></i>先頭に優先追加
+                                    </button>
+                                    <button
+                                        type="button"
                                         onClick={handleRunDryRun}
                                         disabled={!serverOnline || isDryRunning || batchPreview.jobs.length === 0}
                                         className="px-4 py-2 rounded-lg text-xs font-bold bg-sky-600 hover:bg-sky-700 text-white shadow disabled:opacity-40 flex items-center gap-1.5"
@@ -2693,7 +2767,7 @@
                                         title={launchBlocked ? (liveStatus.block_reason || '多重起動防止のため無効') : needsInputDirGuard ? 'ローカル画像フォルダのフルパスを入力してください' : (serverOnline ? '別 PowerShell ウィンドウで本番実行を開始' : 'start_ui.ps1 経由で起動すると有効化')}
                                     >
                                         <i className={`fas ${isLaunching ? 'fa-spinner fa-spin' : (launchBlocked || needsInputDirGuard) ? 'fa-lock' : 'fa-play'}`}></i>
-                                        {launchBlocked ? '起動不可（ロック中）' : needsInputDirGuard ? '起動不可（画像フォルダ未入力）' : 'PowerShell で本番実行'}
+                                        {launchBlocked ? '単発起動不可（キュー追加は可）' : needsInputDirGuard ? '起動不可（画像フォルダ未入力）' : '今すぐ単発実行'}
                                     </button>
                                     <button
                                         type="button"
@@ -2831,9 +2905,347 @@
             );
         };
 
+        // --- 11.5 Queue View (ComfyUI-style persistent queue) ---
+        const QUEUE_STATUS_META = {
+            waiting_connection: { label: '接続待ち', cls: 'bg-amber-100 dark:bg-amber-900/40 text-amber-800 dark:text-amber-300 border-amber-300 dark:border-amber-700', icon: 'fa-hourglass-half fa-spin' },
+            running:            { label: '実行中',   cls: 'bg-emerald-100 dark:bg-emerald-900/40 text-emerald-800 dark:text-emerald-300 border-emerald-300 dark:border-emerald-700', icon: 'fa-spinner fa-spin' },
+            queued:             { label: '待機中',   cls: 'bg-sky-100 dark:bg-sky-900/40 text-sky-800 dark:text-sky-300 border-sky-300 dark:border-sky-700', icon: 'fa-clock' },
+            completed:          { label: '完了',     cls: 'bg-gray-100 dark:bg-gray-800 text-gray-700 dark:text-gray-300 border-gray-300 dark:border-gray-600', icon: 'fa-check-circle' },
+            failed:             { label: '失敗',     cls: 'bg-rose-100 dark:bg-rose-900/40 text-rose-800 dark:text-rose-300 border-rose-300 dark:border-rose-700', icon: 'fa-exclamation-triangle' },
+            cancelled:          { label: 'キャンセル', cls: 'bg-gray-100 dark:bg-gray-800 text-gray-500 border-gray-300 dark:border-gray-600', icon: 'fa-ban' }
+        };
+
+        const QueueView = ({ serverUrl, queueData, serverOnline, onRefresh, onQueueUpdated, onNotify, onGoBatch }) => {
+            const items = Array.isArray(queueData?.items) ? queueData.items : [];
+            const counts = queueData?.counts || { queued: 0, waiting_connection: 0, running: 0, completed: 0, failed: 0, cancelled: 0 };
+            const paused = Boolean(queueData?.paused);
+            const serverSettings = queueData?.settings || {};
+
+            const [form, setForm] = React.useState({
+                auto_dispatch: true,
+                on_failure: 'continue',
+                max_queue_items: 50,
+                poll_interval_sec: 10,
+                default_storage_mode: 'drive',
+                default_retry_forever: false,
+                default_vm_retry_interval_sec: 300,
+                default_vm_profiles: '',
+                default_output_dir: ''
+            });
+            const [isSavingCfg, setIsSavingCfg] = React.useState(false);
+
+            React.useEffect(() => {
+                if (!queueData?.settings) return;
+                setForm({
+                    auto_dispatch: Boolean(serverSettings.auto_dispatch ?? true),
+                    on_failure: serverSettings.on_failure || 'continue',
+                    max_queue_items: Number(serverSettings.max_queue_items ?? 50),
+                    poll_interval_sec: Number(serverSettings.poll_interval_sec ?? 10),
+                    default_storage_mode: serverSettings.default_storage_mode || 'drive',
+                    default_retry_forever: Boolean(serverSettings.default_retry_forever ?? false),
+                    default_vm_retry_interval_sec: Number(serverSettings.default_vm_retry_interval_sec ?? 300),
+                    default_vm_profiles: serverSettings.default_vm_profiles || '',
+                    default_output_dir: serverSettings.default_output_dir || ''
+                });
+            }, [
+                serverSettings.auto_dispatch,
+                serverSettings.on_failure,
+                serverSettings.max_queue_items,
+                serverSettings.poll_interval_sec,
+                serverSettings.default_storage_mode,
+                serverSettings.default_retry_forever,
+                serverSettings.default_vm_retry_interval_sec,
+                serverSettings.default_vm_profiles,
+                serverSettings.default_output_dir
+            ]);
+
+            const postQueueAction = async (path, payload = {}, okMsg = '') => {
+                try {
+                    const res = await fetch(`${serverUrl}${path}`, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify(payload)
+                    });
+                    const data = await res.json();
+                    if (!res.ok || !data.ok) {
+                        onNotify(`エラー: ${data.error || res.status}`);
+                        return false;
+                    }
+                    if (onQueueUpdated) onQueueUpdated(data);
+                    if (okMsg) onNotify(okMsg);
+                    return true;
+                } catch (err) {
+                    onNotify(`通信エラー: ${err.message}`);
+                    return false;
+                }
+            };
+
+            const handleSaveSettings = async () => {
+                setIsSavingCfg(true);
+                await postQueueAction('/api/queue/settings', {
+                    settings: {
+                        auto_dispatch: Boolean(form.auto_dispatch),
+                        on_failure: form.on_failure,
+                        max_queue_items: Number(form.max_queue_items),
+                        poll_interval_sec: Number(form.poll_interval_sec),
+                        default_storage_mode: form.default_storage_mode,
+                        default_retry_forever: Boolean(form.default_retry_forever),
+                        default_vm_retry_interval_sec: Number(form.default_vm_retry_interval_sec),
+                        default_vm_profiles: form.default_vm_profiles,
+                        default_output_dir: form.default_output_dir
+                    }
+                }, 'キュー設定を保存しました');
+                setIsSavingCfg(false);
+            };
+
+            const queuedIds = items.filter(i => i.status === 'queued').map(i => i.id);
+
+            return (
+                <div className="grid grid-cols-1 xl:grid-cols-3 gap-5">
+                    <div className="xl:col-span-2 space-y-4">
+                        <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
+                            {[
+                                { label: '待機中', val: counts.queued || 0, cls: 'text-sky-600 dark:text-sky-400' },
+                                { label: '接続待ち', val: counts.waiting_connection || 0, cls: 'text-amber-600 dark:text-amber-400' },
+                                { label: '実行中', val: counts.running || 0, cls: 'text-emerald-600 dark:text-emerald-400' },
+                                { label: '完了', val: counts.completed || 0, cls: 'text-gray-700 dark:text-gray-200' },
+                                { label: '失敗', val: counts.failed || 0, cls: 'text-rose-600 dark:text-rose-400' }
+                            ].map(card => (
+                                <div key={card.label} className="bg-white dark:bg-dark-card rounded-xl border border-gray-200 dark:border-dark-border p-3">
+                                    <div className="text-[11px] text-gray-500 dark:text-dark-subtext">{card.label}</div>
+                                    <div className={`text-2xl font-bold font-mono ${card.cls}`}>{card.val}</div>
+                                </div>
+                            ))}
+                        </div>
+
+                        <div className="bg-white dark:bg-dark-card rounded-xl border border-gray-200 dark:border-dark-border p-4 flex flex-wrap items-center justify-between gap-3">
+                            <div className="flex items-center gap-2 flex-wrap">
+                                <button
+                                    type="button"
+                                    disabled={!serverOnline}
+                                    onClick={() => postQueueAction(paused ? '/api/queue/resume' : '/api/queue/pause', {}, paused ? 'キューの自動消化を再開しました' : 'キューの自動消化を一時停止しました')}
+                                    className={`px-3.5 py-2 rounded-lg text-white text-xs font-bold flex items-center gap-1.5 disabled:opacity-40 ${paused ? 'bg-emerald-600 hover:bg-emerald-500' : 'bg-amber-600 hover:bg-amber-500'}`}
+                                >
+                                    <i className={`fas ${paused ? 'fa-play' : 'fa-pause'}`}></i>
+                                    <span>{paused ? '自動消化を再開' : '自動消化を一時停止'}</span>
+                                </button>
+                                <button
+                                    type="button"
+                                    onClick={onGoBatch}
+                                    className="px-3.5 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold flex items-center gap-1.5"
+                                >
+                                    <i className="fas fa-plus"></i>バッチ処理から追加
+                                </button>
+                            </div>
+                            <div className="flex items-center gap-2 flex-wrap">
+                                <button
+                                    type="button"
+                                    disabled={!serverOnline}
+                                    onClick={onRefresh}
+                                    className="px-3 py-2 rounded-lg border border-gray-300 dark:border-gray-600 bg-gray-50 dark:bg-gray-800 hover:bg-gray-100 dark:hover:bg-gray-700 text-xs font-bold disabled:opacity-40"
+                                >
+                                    <i className="fas fa-sync-alt mr-1"></i>更新
+                                </button>
+                                <button
+                                    type="button"
+                                    disabled={!serverOnline}
+                                    onClick={() => postQueueAction('/api/queue/clear-finished', {}, '完了/キャンセル済みを削除しました')}
+                                    className="px-3 py-2 rounded-lg border border-gray-300 dark:border-gray-600 bg-gray-50 dark:bg-gray-800 hover:bg-gray-100 dark:hover:bg-gray-700 text-xs font-bold disabled:opacity-40"
+                                >
+                                    <i className="fas fa-broom mr-1"></i>完了済みをクリア
+                                </button>
+                            </div>
+                        </div>
+
+                        <div className="bg-white dark:bg-dark-card rounded-xl border border-gray-200 dark:border-dark-border overflow-hidden">
+                            <div className="px-4 py-3 border-b border-gray-200 dark:border-dark-border flex items-center justify-between gap-2">
+                                <h2 className="text-sm font-bold text-gray-800 dark:text-white flex items-center gap-2">
+                                    <i className="fas fa-stream text-emerald-500"></i>キュー一覧
+                                </h2>
+                                <span className="text-[11px] font-mono text-gray-500 dark:text-dark-subtext">
+                                    {serverOnline ? `worker: ${paused ? 'paused' : 'active'} / 待機: ${counts.queued || 0} / 上限: ${serverSettings.max_queue_items || 50}件` : 'サーバー未接続 (start_ui.ps1 で起動)'}
+                                </span>
+                            </div>
+                            {!serverOnline ? (
+                                <div className="p-8 text-center text-xs text-gray-400">
+                                    起動サーバー未接続のためキューを表示できません（<code>start_ui.ps1</code> 起動後に利用可能）。
+                                </div>
+                            ) : items.length === 0 ? (
+                                <div className="p-8 text-center text-xs text-gray-400">
+                                    キューは空です。「バッチ処理」タブから「キュー末尾に追加」で連続投入できます。
+                                </div>
+                            ) : (
+                                <div className="divide-y divide-gray-200 dark:divide-gray-700">
+                                    {items.map(item => {
+                                        const meta = QUEUE_STATUS_META[item.status] || QUEUE_STATUS_META.queued;
+                                        const qPos = queuedIds.indexOf(item.id);
+                                        return (
+                                            <div key={item.id} className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 hover:bg-gray-50 dark:hover:bg-gray-800/40 transition">
+                                                <div className="space-y-1 min-w-0">
+                                                    <div className="flex items-center gap-2 flex-wrap">
+                                                        <span className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full border text-[11px] font-bold ${meta.cls}`}>
+                                                            <i className={`fas ${meta.icon}`}></i>{meta.label}
+                                                        </span>
+                                                        <span className="font-mono font-bold text-xs text-gray-800 dark:text-gray-100 truncate">{item.batch_id}</span>
+                                                        <span className="text-[11px] text-gray-500 dark:text-gray-400">{item.model_name || '-'} ({item.job_count || 0} jobs)</span>
+                                                    </div>
+                                                    <div className="flex items-center gap-3 flex-wrap text-[11px] text-gray-500 dark:text-gray-400 font-mono">
+                                                        <span><i className="fas fa-microchip mr-1"></i>{item.vm_profiles || '(既定)'}</span>
+                                                        <span><i className="fas fa-database mr-1"></i>{item.storage_mode || 'drive'}</span>
+                                                        <span><i className="far fa-clock mr-1"></i>{String(item.created_at || '').slice(11, 19) || '-'}</span>
+                                                    </div>
+                                                    {item.note && (
+                                                        <div className="text-[11px] text-gray-600 dark:text-gray-300">{item.note}</div>
+                                                    )}
+                                                </div>
+                                                <div className="flex items-center gap-1.5 shrink-0 text-[11px]">
+                                                    {item.status === 'queued' && (
+                                                        <>
+                                                            <button type="button" disabled={qPos <= 0} onClick={() => postQueueAction('/api/queue/reorder', { id: item.id, direction: 'up' })} title="上へ" className="px-2 py-1 rounded border border-gray-300 dark:border-gray-600 hover:bg-gray-100 dark:hover:bg-gray-700 disabled:opacity-30">
+                                                                <i className="fas fa-arrow-up"></i>
+                                                            </button>
+                                                            <button type="button" disabled={qPos >= queuedIds.length - 1} onClick={() => postQueueAction('/api/queue/reorder', { id: item.id, direction: 'down' })} title="下へ" className="px-2 py-1 rounded border border-gray-300 dark:border-gray-600 hover:bg-gray-100 dark:hover:bg-gray-700 disabled:opacity-30">
+                                                                <i className="fas fa-arrow-down"></i>
+                                                            </button>
+                                                            <button type="button" onClick={() => postQueueAction('/api/queue/cancel', { id: item.id }, `${item.batch_id} をキャンセルしました`)} title="キャンセル" className="px-2 py-1 rounded border border-rose-300 dark:border-rose-700 text-rose-600 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-900/30">
+                                                                <i className="fas fa-times"></i>
+                                                            </button>
+                                                        </>
+                                                    )}
+                                                    {(item.status === 'failed' || item.status === 'cancelled') && (
+                                                        <button type="button" onClick={() => postQueueAction('/api/queue/retry', { id: item.id }, `${item.batch_id} を再投入しました`)} className="px-2.5 py-1 rounded bg-sky-600 hover:bg-sky-500 text-white font-bold">
+                                                            <i className="fas fa-redo mr-1"></i>再投入
+                                                        </button>
+                                                    )}
+                                                </div>
+                                            </div>
+                                        );
+                                    })}
+                                </div>
+                            )}
+                        </div>
+                    </div>
+
+                    <aside className="space-y-4">
+                        <div className="bg-white dark:bg-dark-card rounded-xl border border-gray-200 dark:border-dark-border p-5 space-y-4">
+                            <div className="flex items-center justify-between">
+                                <h2 className="text-sm font-bold text-gray-800 dark:text-white flex items-center gap-2">
+                                    <i className="fas fa-sliders-h text-indigo-500"></i>キュー設定
+                                </h2>
+                                <span className="text-[10px] px-2 py-0.5 rounded bg-indigo-100 dark:bg-indigo-900/40 text-indigo-700 dark:text-indigo-300 font-bold">
+                                    永続保存
+                                </span>
+                            </div>
+
+                            <div className="space-y-3 text-xs">
+                                <label className="flex items-center justify-between gap-2 p-2.5 rounded-lg bg-gray-50 dark:bg-gray-800 border border-gray-200 dark:border-gray-700 cursor-pointer">
+                                    <div>
+                                        <div className="font-bold">自動ディスパッチ</div>
+                                        <div className="text-[11px] text-gray-500 dark:text-gray-400">前バッチ完了後に自動で次を開始</div>
+                                    </div>
+                                    <input type="checkbox" checked={form.auto_dispatch} onChange={e => setForm(prev => ({ ...prev, auto_dispatch: e.target.checked }))} className="w-4 h-4 accent-emerald-600" />
+                                </label>
+
+                                <label className="flex items-center justify-between gap-2 p-2.5 rounded-lg bg-gray-50 dark:bg-gray-800 border border-gray-200 dark:border-gray-700 cursor-pointer">
+                                    <div>
+                                        <div className="font-bold">接続待ち無限リトライ（既定）</div>
+                                        <div className="text-[11px] text-gray-500 dark:text-gray-400">HTTP 503 時は諦めずに再試行</div>
+                                    </div>
+                                    <input type="checkbox" checked={form.default_retry_forever} onChange={e => setForm(prev => ({ ...prev, default_retry_forever: e.target.checked }))} className="w-4 h-4 accent-emerald-600" />
+                                </label>
+
+                                <div>
+                                    <label className="block font-bold mb-1 text-gray-600 dark:text-gray-300">失敗時の挙動</label>
+                                    <select value={form.on_failure} onChange={e => setForm(prev => ({ ...prev, on_failure: e.target.value }))} className="w-full px-3 py-2 rounded-lg border border-gray-300 dark:border-gray-600 bg-gray-50 dark:bg-gray-800 text-gray-800 dark:text-white">
+                                        <option value="continue">continue（次のキューへ進む）</option>
+                                        <option value="pause">pause（キューを一時停止する）</option>
+                                    </select>
+                                </div>
+
+                                <div className="grid grid-cols-2 gap-2">
+                                    <div>
+                                        <label className="block font-bold mb-1 text-gray-600 dark:text-gray-300">キュー上限件数</label>
+                                        <input type="number" min="1" max="500" value={form.max_queue_items} onChange={e => setForm(prev => ({ ...prev, max_queue_items: e.target.value }))} className="w-full px-3 py-2 rounded-lg border border-gray-300 dark:border-gray-600 bg-gray-50 dark:bg-gray-800 font-mono text-gray-800 dark:text-white" />
+                                    </div>
+                                    <div>
+                                        <label className="block font-bold mb-1 text-gray-600 dark:text-gray-300">確認間隔 (秒)</label>
+                                        <input type="number" min="3" max="120" value={form.poll_interval_sec} onChange={e => setForm(prev => ({ ...prev, poll_interval_sec: e.target.value }))} className="w-full px-3 py-2 rounded-lg border border-gray-300 dark:border-gray-600 bg-gray-50 dark:bg-gray-800 font-mono text-gray-800 dark:text-white" />
+                                    </div>
+                                </div>
+
+                                <div className="grid grid-cols-2 gap-2">
+                                    <div>
+                                        <label className="block font-bold mb-1 text-gray-600 dark:text-gray-300">既定ストレージ</label>
+                                        <select value={form.default_storage_mode} onChange={e => setForm(prev => ({ ...prev, default_storage_mode: e.target.value }))} className="w-full px-3 py-2 rounded-lg border border-gray-300 dark:border-gray-600 bg-gray-50 dark:bg-gray-800 text-gray-800 dark:text-white">
+                                            <option value="hf">hf（直DL+回収）</option>
+                                            <option value="drive">drive（マウント）</option>
+                                        </select>
+                                    </div>
+                                    <div>
+                                        <label className="block font-bold mb-1 text-gray-600 dark:text-gray-300">再試行間隔 (秒)</label>
+                                        <input type="number" min="10" max="1800" value={form.default_vm_retry_interval_sec} onChange={e => setForm(prev => ({ ...prev, default_vm_retry_interval_sec: e.target.value }))} className="w-full px-3 py-2 rounded-lg border border-gray-300 dark:border-gray-600 bg-gray-50 dark:bg-gray-800 font-mono text-gray-800 dark:text-white" />
+                                    </div>
+                                </div>
+
+                                <div>
+                                    <label className="block font-bold mb-1 text-gray-600 dark:text-gray-300">既定 GPU プロファイル順</label>
+                                    <input type="text" value={form.default_vm_profiles} onChange={e => setForm(prev => ({ ...prev, default_vm_profiles: e.target.value }))} placeholder="例: L4,A100,G4,A100:hm" className="w-full px-3 py-2 rounded-lg border border-gray-300 dark:border-gray-600 bg-gray-50 dark:bg-gray-800 font-mono text-gray-800 dark:text-white" />
+                                </div>
+
+                                <div>
+                                    <label className="block font-bold mb-1 text-gray-600 dark:text-gray-300">既定出力フォルダ (hf時)</label>
+                                    <input type="text" value={form.default_output_dir} onChange={e => setForm(prev => ({ ...prev, default_output_dir: e.target.value }))} placeholder="例: C:\path\to\output" className="w-full px-3 py-2 rounded-lg border border-gray-300 dark:border-gray-600 bg-gray-50 dark:bg-gray-800 font-mono text-[11px] text-gray-800 dark:text-white" />
+                                </div>
+
+                                <button
+                                    type="button"
+                                    disabled={!serverOnline || isSavingCfg}
+                                    onClick={handleSaveSettings}
+                                    className="w-full py-2.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-bold shadow-sm disabled:opacity-40"
+                                >
+                                    <i className={`fas ${isSavingCfg ? 'fa-spinner fa-spin' : 'fa-save'} mr-1.5`}></i>設定を保存
+                                </button>
+                            </div>
+                        </div>
+                    </aside>
+                </div>
+            );
+        };
+
         // --- 12. Main App ---
         const App = () => {
             const [activeTab, setActiveTab] = React.useState('manage');
+            const serverUrl = React.useMemo(() => (
+                window.location.protocol === 'http:' ? window.location.origin : 'http://127.0.0.1:8787'
+            ), []);
+            const [queueServerOnline, setQueueServerOnline] = React.useState(false);
+            const [queueData, setQueueData] = React.useState(null);
+
+            const refreshQueue = React.useCallback(async () => {
+                try {
+                    const res = await fetch(`${serverUrl}/api/queue`);
+                    if (!res.ok) { setQueueServerOnline(false); return; }
+                    const data = await res.json();
+                    if (data && data.ok) {
+                        setQueueData(data);
+                        setQueueServerOnline(true);
+                    }
+                } catch (_) {
+                    setQueueServerOnline(false);
+                }
+            }, [serverUrl]);
+
+            React.useEffect(() => {
+                refreshQueue();
+                const timer = setInterval(refreshQueue, 10000);
+                return () => clearInterval(timer);
+            }, [refreshQueue]);
+
+            const queuePendingCount = (
+                Number(queueData?.counts?.queued || 0)
+                + Number(queueData?.counts?.waiting_connection || 0)
+                + Number(queueData?.counts?.running || 0)
+            );
             const [isDark, setIsDark] = React.useState(() => {
                 const saved = localStorage.getItem(THEME_KEY);
                 return saved ? saved === 'dark' : true;
@@ -3093,6 +3505,7 @@
                     <Header
                         activeTab={activeTab}
                         onTabChange={setActiveTab}
+                        queuePendingCount={queuePendingCount}
                         isConnected={!!rootHandle}
                         onConnect={handleConnect}
                         onReconnect={handleReconnect}
@@ -3118,6 +3531,17 @@
                             isConnected={!!rootHandle}
                             promptsDirHandle={promptsDirHandle}
                             onNotify={notify}
+                            onQueueUpdated={(data) => { setQueueData(data); setQueueServerOnline(true); }}
+                        />
+                    ) : activeTab === 'queue' ? (
+                        <QueueView
+                            serverUrl={serverUrl}
+                            queueData={queueData}
+                            serverOnline={queueServerOnline}
+                            onRefresh={refreshQueue}
+                            onQueueUpdated={(data) => { setQueueData(data); setQueueServerOnline(true); }}
+                            onNotify={notify}
+                            onGoBatch={() => setActiveTab('batch')}
                         />
                     ) : (
                         <>

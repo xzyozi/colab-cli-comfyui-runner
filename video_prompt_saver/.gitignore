@@ -5,6 +5,7 @@ __pycache__/
 # Data & local files
 local_config.json
 data/prompts.json
+data/queue.json
 data/videos/*
 !data/videos/.gitkeep
 data/prompts/*
