@@ -228,11 +228,15 @@ class VideoPromptSaverServerTest(unittest.TestCase):
             qpath = root / "queue.json"
             launched: list[str] = []
 
+            def _fake_launcher(_r: Path, bp: Path, **_kw: object) -> Path:
+                launched.append(bp.name)
+                return bp.with_suffix(".launch.ps1")
+
             qm = server.QueueManager(
                 queue_path=qpath,
                 status_getter=lambda _r: {"is_running": True, "can_launch": False, "phase": "vm_provisioning"},
                 logs_getter=lambda _r, limit=10: [],
-                launcher=lambda _r, bp, **_kw: (launched.append(bp.name), bp.with_suffix(".launch.ps1"))[1],
+                launcher=_fake_launcher,
             )
             item1 = qm.enqueue(runner, self._make_batch("b_01"))
             item2 = qm.enqueue(runner, self._make_batch("b_02"))
@@ -262,11 +266,15 @@ class VideoPromptSaverServerTest(unittest.TestCase):
             logs: list[dict[str, object]] = []
             launched: list[str] = []
 
+            def _fake_launcher(_r: Path, bp: Path, **_kw: object) -> Path:
+                launched.append(bp.stem)
+                return bp.with_suffix(".launch.ps1")
+
             qm = server.QueueManager(
                 queue_path=qpath,
                 status_getter=lambda _r: dict(state),
                 logs_getter=lambda _r, limit=10: list(logs),
-                launcher=lambda _r, bp, **_kw: (launched.append(bp.stem), bp.with_suffix(".launch.ps1"))[1],
+                launcher=_fake_launcher,
             )
             qm.update_settings({"on_failure": "pause", "max_queue_items": 5, "default_vm_profiles": "L4,A100"})
             item1 = qm.enqueue(runner, self._make_batch("b_fail"))

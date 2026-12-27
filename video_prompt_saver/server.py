@@ -884,7 +884,7 @@ class QueueManager:
                         logs = self._logs_getter(runner_dir, limit=10)
                         matched = next((lg for lg in logs if lg.get("batch_id") == active.get("batch_id")), None)
                         log_status = str(matched.get("status") or "") if matched else ""
-                        if log_status == "completed":
+                        if log_status == "completed" and matched is not None:
                             active["status"] = "completed"
                             active["ended_at"] = _now_iso()
                             active["note"] = (
