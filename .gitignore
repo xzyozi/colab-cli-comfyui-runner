@@ -42,3 +42,7 @@ Thumbs.db
 
 # tmp_script
 tmp_script/*
+
+# runtime logs / lock state
+logs/
+state/
