@@ -453,6 +453,7 @@ class JobExecutionRecord:
     output_relpath: str | None = None
     elapsed_sec: float | None = None
     error_code: str | None = None
+    error_message: str | None = None
     seed: int | None = None
 
 
