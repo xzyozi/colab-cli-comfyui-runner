@@ -62,6 +62,57 @@ logger = logging.getLogger(__name__)
 
 _CONSECUTIVE_FAILURE_LIMIT = 2
 _LIVE_STATUS_RELPATH = Path("state") / "live_status.json"
+_LAST_GPU_RELPATH = Path("state") / "last_gpu.json"
+
+
+def _is_unallocated_503(exc: Exception) -> bool:
+    """HTTP 503 等の未割当エラー（VM未作成が明白なケース）かどうかを判定する。"""
+    msg = str(exc).lower()
+    return "503" in msg or "service unavailable" in msg or "no backends" in msg
+
+
+def _reorder_vm_profiles_by_last_success(
+    vm_profiles: Sequence[tuple[str, bool]],
+    base_dir: Path | None,
+) -> list[tuple[str, bool]]:
+    """直近成功した GPU プロファイルが候補に含まれていれば先頭へ寄せる。"""
+    profiles = list(vm_profiles)
+    if base_dir is None or len(profiles) <= 1:
+        return profiles
+    path = base_dir / _LAST_GPU_RELPATH
+    if not path.is_file():
+        return profiles
+    try:
+        raw = read_json_file(path)
+    except Exception:  # noqa: BLE001
+        return profiles
+    last_gpu = raw.get("gpu")
+    last_hm = raw.get("high_mem")
+    if not isinstance(last_gpu, str) or not isinstance(last_hm, bool):
+        return profiles
+    preferred = (last_gpu, last_hm)
+    if preferred in profiles and profiles[0] != preferred:
+        profiles.remove(preferred)
+        profiles.insert(0, preferred)
+        logger.info("直近成功した GPU プロファイルを先頭へ優先配置しました: gpu=%s, high_mem=%s", last_gpu, last_hm)
+    return profiles
+
+
+def _record_last_success_gpu(base_dir: Path | None, gpu: str, high_mem: bool) -> None:
+    if base_dir is None:
+        return
+    try:
+        atomic_write_json(
+            base_dir / _LAST_GPU_RELPATH,
+            {
+                "gpu": gpu,
+                "high_mem": high_mem,
+                "label": f"{gpu}:hm" if high_mem else gpu,
+                "updated_at": utc_now_iso(),
+            },
+        )
+    except OSError as exc:
+        logger.debug("last_gpu.json 保存をスキップしました: %s", exc)
 
 
 def _write_live_status(base_dir: Path, payload: dict[str, Any]) -> None:
@@ -266,6 +317,7 @@ def provision_vm_and_tunnel(
     cancel_event: threading.Event | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
     status_callback: Callable[[dict[str, Any]], None] | None = None,
+    base_dir: Path | None = None,
 ) -> tuple[VmSessionDto, ExecutionLock]:
     """`F-002`: `colab new` 直前にロックへ `session_name` を記録し、VM起動・Driveマウント・SSH転送を行う。
 
@@ -294,12 +346,13 @@ def provision_vm_and_tunnel(
     if not vm_profiles:
         raise VmProvisionError("試行可能な GPU プロファイル候補が空です。")
 
+    ordered_profiles = _reorder_vm_profiles_by_last_success(vm_profiles, base_dir)
     updated_lock = lock_manager.update_session_name(lock, session_name)
     last_exc: VmProvisionError | None = None
     round_num = 1
     while True:
         last_exc = None
-        for gpu, high_mem in vm_profiles:
+        for gpu, high_mem in ordered_profiles:
             if cancel_event is not None and cancel_event.is_set():
                 raise KeyboardInterrupt
             try:
@@ -323,6 +376,7 @@ def provision_vm_and_tunnel(
                     )
                 colab.new_session(session_name, gpu=gpu, high_mem=high_mem)
                 logger.info("Colab VM 起動完了: session=%s, gpu=%s, high_mem=%s", session_name, gpu, high_mem)
+                _record_last_success_gpu(base_dir, gpu, high_mem)
                 if status_callback is not None:
                     gpu_label = f"{gpu}:hm" if high_mem else gpu
                     status_callback(
@@ -345,11 +399,17 @@ def provision_vm_and_tunnel(
                     high_mem,
                     exc,
                 )
-                try:
-                    if session_name in colab.list_sessions():
-                        colab.stop_session(session_name)
-                except Exception as stop_exc:
-                    logger.warning("失敗後のセッション掃除に失敗しました (%s): %s", session_name, stop_exc)
+                if _is_unallocated_503(exc):
+                    logger.debug(
+                        "HTTP 503 未割当のため失敗後の list_sessions() 掃除をスキップします (%s)",
+                        session_name,
+                    )
+                else:
+                    try:
+                        if session_name in colab.list_sessions():
+                            colab.stop_session(session_name)
+                    except Exception as stop_exc:
+                        logger.warning("失敗後のセッション掃除に失敗しました (%s): %s", session_name, stop_exc)
         if last_exc is None:
             break
         if not retry_forever:
@@ -845,6 +905,7 @@ def run_batch_pipeline(
             vm_retry_interval_sec=request.vm_retry_interval_sec,
             cancel_event=cancel_requested,
             status_callback=_emit_live,
+            base_dir=request.base_dir,
         )
         tunnel_handle = vm_session.tunnel_handle
 
