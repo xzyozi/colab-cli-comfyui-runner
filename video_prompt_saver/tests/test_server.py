@@ -353,6 +353,44 @@ class VideoPromptSaverServerTest(unittest.TestCase):
             self.assertEqual(snap_after["counts"]["waiting_connection"], 1)
             self.assertFalse(snap_after["items"][0].get("external", False))
 
+    def test_get_live_status_reads_live_status_json_and_skips_cim(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            runner = self._make_fake_runner(Path(tmp))
+            (runner / "state").mkdir()
+            (runner / "logs").mkdir()
+            (runner / "state" / "active_batch.lock").write_text(
+                json.dumps({"batch_id": "b_fast", "pid": 12345, "session_name": "ccr-fast"}),
+                encoding="utf-8",
+            )
+            (runner / "state" / "live_status.json").write_text(
+                json.dumps(
+                    {
+                        "batch_id": "b_fast",
+                        "phase": "vm_retry_wait",
+                        "trying_gpu": "L4",
+                        "round": 3,
+                        "last_message": "L4 を確保中 (round 3)",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            cim_called = False
+
+            def _should_not_run() -> str | None:
+                nonlocal cim_called
+                cim_called = True
+                return "colab.exe"
+
+            st = server.get_live_status(
+                runner,
+                active_command_getter=_should_not_run,
+                pid_alive_checker=lambda _pid: True,
+            )
+            self.assertFalse(cim_called)
+            self.assertEqual(st["trying_gpu"], "L4")
+            self.assertEqual(st["round"], 3)
+            self.assertEqual(st["last_message"], "L4 を確保中 (round 3)")
+
 
 if __name__ == "__main__":
     unittest.main()

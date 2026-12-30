@@ -369,7 +369,20 @@ def get_live_status(
     latest = latest_logs[0] if latest_logs else None
     latest_status = str(latest.get("status") or "") if latest else ""
     is_log_active = latest_status in _ACTIVE_BATCH_STATUSES
-    active_command = active_command_getter() if (has_lock or is_log_active) else None
+
+    live_status_path = runner_dir / "state" / "live_status.json"
+    live_info: dict[str, Any] | None = None
+    if live_status_path.is_file():
+        try:
+            loaded_live = json.loads(live_status_path.read_text(encoding="utf-8"))
+            if isinstance(loaded_live, dict):
+                live_info = loaded_live
+        except (OSError, json.JSONDecodeError):
+            live_info = None
+
+    # PID生存が確認できて live_status.json がある場合は重い Get-CimInstance をスキップ
+    skip_cim = has_lock and lock_pid_alive is True and live_info is not None
+    active_command = None if skip_cim else (active_command_getter() if (has_lock or is_log_active) else None)
 
     has_stale_lock = False
     block_reason = ""
@@ -458,6 +471,14 @@ def get_live_status(
         "failed_count": latest.get("failed_count", 0) if latest else 0,
         "skipped_count": latest.get("skipped_count", 0) if latest else 0,
         "job_count": latest.get("job_count", 0) if latest else 0,
+        "trying_gpu": live_info.get("trying_gpu") if live_info else None,
+        "connected_gpu": live_info.get("connected_gpu") if live_info else None,
+        "round": live_info.get("round") if live_info else None,
+        "next_retry_at": live_info.get("next_retry_at") if live_info else None,
+        "current_job": live_info.get("current_job") if live_info else None,
+        "last_message": live_info.get("last_message") if live_info else None,
+        "last_error": live_info.get("last_error") if live_info else None,
+        "live_updated_at": live_info.get("updated_at") if live_info else None,
         "active_command": active_command,
     }
 
@@ -722,10 +743,14 @@ class QueueManager:
                             synth_note = str(st_live.get("block_reason") or "残存ロック検知")
                         elif phase in _WAITING_PHASES:
                             synth_status = "waiting_connection"
-                            synth_note = "Colab VM 接続・確保待ち（キュー外 / 起動済み）"
+                            synth_note = str(
+                                st_live.get("last_message") or "Colab VM 接続・確保待ち（キュー外 / 起動済み）"
+                            )
                         else:
                             synth_status = "running"
-                            synth_note = f"実行中 ({phase or 'running'})（キュー外 / 起動済み）"
+                            synth_note = str(
+                                st_live.get("last_message") or f"実行中 ({phase or 'running'})（キュー外 / 起動済み）"
+                            )
                         synth_item: dict[str, Any] = {
                             "id": f"ext-{ext_batch_id or 'active'}",
                             "batch_id": ext_batch_id or "(実行中)",
@@ -972,9 +997,10 @@ class QueueManager:
                     if st.get("is_running"):
                         phase = str(st.get("phase") or "")
                         new_status = "waiting_connection" if phase in _WAITING_PHASES else "running"
-                        new_note = (
+                        default_note = (
                             "Colab VM 接続・確保待ち" if new_status == "waiting_connection" else f"実行中 ({phase})"
                         )
+                        new_note = str(st.get("last_message") or default_note)
                         if active.get("status") != new_status or active.get("note") != new_note:
                             active["status"] = new_status
                             active["note"] = new_note
