@@ -144,8 +144,8 @@ class HttpWsComfyApiClient:
         except httpx.HTTPError as exc:
             raise JobApiTransientError(f"/upload/image 通信エラー: {exc}") from exc
 
-        if resp.status_code >= 500:
-            raise JobApiTransientError(f"/upload/image サーバエラー: HTTP {resp.status_code}")
+        if resp.status_code >= 500 or resp.status_code in {408, 429}:
+            raise JobApiTransientError(f"/upload/image サーバ/一時エラー: HTTP {resp.status_code}")
         if resp.status_code >= 400:
             raise JobValidationError(f"/upload/image リクエスト不正: HTTP {resp.status_code} {resp.text}")
 
@@ -178,8 +178,8 @@ class HttpWsComfyApiClient:
         except httpx.HTTPError as exc:
             raise JobApiTransientError(f"/prompt 通信エラー: {exc}") from exc
 
-        if resp.status_code >= 500:
-            raise JobApiTransientError(f"/prompt サーバエラー: HTTP {resp.status_code}")
+        if resp.status_code >= 500 or resp.status_code in {408, 429}:
+            raise JobApiTransientError(f"/prompt サーバ/一時エラー: HTTP {resp.status_code}")
         if resp.status_code >= 400:
             raise JobValidationError(f"/prompt バリデーションエラー: HTTP {resp.status_code} {resp.text}")
 

@@ -213,3 +213,28 @@ def test_ws_normal_completion_and_execution_error(monkeypatch: pytest.MonkeyPatc
         api.submit_prompt({}, client_id="c1")
     with pytest.raises(JobValidationError):
         api.upload_image(Path("non_existent_image.png"))
+
+
+@pytest.mark.parametrize("status_code", [408, 429])
+def test_upload_and_submit_treat_408_429_as_transient(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    status_code: int,
+) -> None:
+    """HTTP 408 / 429 は一時エラー（JobApiTransientError）として扱うこと。"""
+    img = tmp_path / "sample.png"
+    img.write_bytes(b"png")
+
+    def _handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(status_code, text="temporary")
+
+    orig_client = httpx.Client
+    monkeypatch.setattr(
+        "colab_cli_comfyui_runner.comfy_client.httpx.Client",
+        lambda **kw: orig_client(transport=httpx.MockTransport(_handler), **kw),
+    )
+    api = HttpWsComfyApiClient(base_url="http://127.0.0.1:8188")
+    with pytest.raises(JobApiTransientError):
+        api.upload_image(img)
+    with pytest.raises(JobApiTransientError):
+        api.submit_prompt({}, client_id="c1")
