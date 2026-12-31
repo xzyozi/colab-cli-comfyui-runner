@@ -369,7 +369,20 @@ def get_live_status(
     latest = latest_logs[0] if latest_logs else None
     latest_status = str(latest.get("status") or "") if latest else ""
     is_log_active = latest_status in _ACTIVE_BATCH_STATUSES
-    active_command = active_command_getter() if (has_lock or is_log_active) else None
+
+    live_status_path = runner_dir / "state" / "live_status.json"
+    live_info: dict[str, Any] | None = None
+    if live_status_path.is_file():
+        try:
+            loaded_live = json.loads(live_status_path.read_text(encoding="utf-8"))
+            if isinstance(loaded_live, dict):
+                live_info = loaded_live
+        except (OSError, json.JSONDecodeError):
+            live_info = None
+
+    # PID生存が確認できて live_status.json がある場合は重い Get-CimInstance をスキップ
+    skip_cim = has_lock and lock_pid_alive is True and live_info is not None
+    active_command = None if skip_cim else (active_command_getter() if (has_lock or is_log_active) else None)
 
     has_stale_lock = False
     block_reason = ""
@@ -458,6 +471,14 @@ def get_live_status(
         "failed_count": latest.get("failed_count", 0) if latest else 0,
         "skipped_count": latest.get("skipped_count", 0) if latest else 0,
         "job_count": latest.get("job_count", 0) if latest else 0,
+        "trying_gpu": live_info.get("trying_gpu") if live_info else None,
+        "connected_gpu": live_info.get("connected_gpu") if live_info else None,
+        "round": live_info.get("round") if live_info else None,
+        "next_retry_at": live_info.get("next_retry_at") if live_info else None,
+        "current_job": live_info.get("current_job") if live_info else None,
+        "last_message": live_info.get("last_message") if live_info else None,
+        "last_error": live_info.get("last_error") if live_info else None,
+        "live_updated_at": live_info.get("updated_at") if live_info else None,
         "active_command": active_command,
     }
 
@@ -689,8 +710,69 @@ class QueueManager:
         )
         return ps1_path
 
-    def get_snapshot(self) -> dict[str, Any]:
+    def get_snapshot(
+        self,
+        runner_dir: Path | None = None,
+        *,
+        include_external: bool = True,
+    ) -> dict[str, Any]:
         with self._lock:
+            display_items: list[dict[str, Any]] = [dict(i) for i in self._items]
+
+            target_runner = runner_dir
+            if include_external and target_runner is None:
+                default_raw = load_default_runner_dir()
+                if default_raw:
+                    cand = Path(default_raw).expanduser().resolve()
+                    if _is_valid_runner_dir(cand):
+                        target_runner = cand
+
+            if include_external and target_runner is not None and target_runner.is_dir():
+                st_live = self._status_getter(target_runner)
+                if st_live.get("is_running") or st_live.get("state") == "stale_lock":
+                    ext_batch_id = str(st_live.get("batch_id") or "")
+                    already_tracked = any(
+                        i.get("batch_id") == ext_batch_id and i.get("status") in _ACTIVE_QUEUE_STATUSES
+                        for i in display_items
+                        if ext_batch_id
+                    )
+                    if not already_tracked:
+                        phase = str(st_live.get("phase") or "")
+                        if st_live.get("state") == "stale_lock":
+                            synth_status = "failed"
+                            synth_note = str(st_live.get("block_reason") or "残存ロック検知")
+                        elif phase in _WAITING_PHASES:
+                            synth_status = "waiting_connection"
+                            synth_note = str(
+                                st_live.get("last_message") or "Colab VM 接続・確保待ち（キュー外 / 起動済み）"
+                            )
+                        else:
+                            synth_status = "running"
+                            synth_note = str(
+                                st_live.get("last_message") or f"実行中 ({phase or 'running'})（キュー外 / 起動済み）"
+                            )
+                        synth_item: dict[str, Any] = {
+                            "id": f"ext-{ext_batch_id or 'active'}",
+                            "batch_id": ext_batch_id or "(実行中)",
+                            "batch_path": "",
+                            "runner_dir": str(target_runner.resolve()),
+                            "model_name": "",
+                            "job_count": int(st_live.get("job_count") or 0),
+                            "status": synth_status,
+                            "vm_profiles": "",
+                            "storage_mode": "",
+                            "retry_forever": False,
+                            "vm_retry_interval_sec": 0,
+                            "output_dir": "",
+                            "created_at": st_live.get("started_at") or _now_iso(),
+                            "started_at": st_live.get("started_at"),
+                            "ended_at": None,
+                            "launcher_path": None,
+                            "external": True,
+                            "note": synth_note,
+                        }
+                        display_items.insert(0, synth_item)
+
             counts = {
                 "queued": 0,
                 "waiting_connection": 0,
@@ -700,7 +782,7 @@ class QueueManager:
                 "cancelled": 0,
             }
             active_item_id: str | None = None
-            for item in self._items:
+            for item in display_items:
                 st = str(item.get("status") or "queued")
                 if st in counts:
                     counts[st] += 1
@@ -711,8 +793,50 @@ class QueueManager:
                 "paused": bool(self._settings.get("paused", False)),
                 "counts": counts,
                 "active_item_id": active_item_id,
-                "items": [dict(i) for i in self._items],
+                "items": display_items,
             }
+
+    def record_external_launch(
+        self,
+        runner_dir: Path,
+        batch_id: str,
+        batch_path: Path,
+        batch_obj: Any,
+        *,
+        vm_profiles: str = "",
+        storage_mode: str = "drive",
+        retry_forever: bool = False,
+        vm_retry_interval_sec: int = 300,
+        output_dir: str = "",
+        launcher_path: Path | None = None,
+    ) -> dict[str, Any]:
+        """単発起動 (`/api/batch/launch`) したバッチもキュー一覧へ反映する。"""
+        with self._lock:
+            item_id = f"q-{self._seq:04d}"
+            self._seq += 1
+            jobs = batch_obj.get("jobs") if isinstance(batch_obj, dict) else []
+            item: dict[str, Any] = {
+                "id": item_id,
+                "batch_id": batch_id,
+                "batch_path": str(batch_path),
+                "runner_dir": str(runner_dir.resolve()),
+                "model_name": str(batch_obj.get("model_name") or "") if isinstance(batch_obj, dict) else "",
+                "job_count": len(jobs) if isinstance(jobs, list) else 0,
+                "status": "waiting_connection",
+                "vm_profiles": vm_profiles,
+                "storage_mode": storage_mode,
+                "retry_forever": bool(retry_forever),
+                "vm_retry_interval_sec": int(vm_retry_interval_sec),
+                "output_dir": output_dir,
+                "created_at": _now_iso(),
+                "started_at": _now_iso(),
+                "ended_at": None,
+                "launcher_path": str(launcher_path) if launcher_path else None,
+                "note": "単発起動（Colab VM 接続待ち）",
+            }
+            self._items.insert(0, item)
+            self._save()
+            return dict(item)
 
     def enqueue(
         self,
@@ -873,9 +997,10 @@ class QueueManager:
                     if st.get("is_running"):
                         phase = str(st.get("phase") or "")
                         new_status = "waiting_connection" if phase in _WAITING_PHASES else "running"
-                        new_note = (
+                        default_note = (
                             "Colab VM 接続・確保待ち" if new_status == "waiting_connection" else f"実行中 ({phase})"
                         )
+                        new_note = str(st.get("last_message") or default_note)
                         if active.get("status") != new_status or active.get("note") != new_note:
                             active["status"] = new_status
                             active["note"] = new_note
@@ -1073,7 +1198,15 @@ class LocalServerHandler(BaseHTTPRequestHandler):
             return
 
         if parsed.path == "/api/queue":
-            self._send_json({"ok": True, **_QUEUE_MANAGER.get_snapshot()})
+            qs = parse_qs(parsed.query)
+            raw_runner = (qs.get("runner_dir") or [""])[0]
+            q_runner_dir: Path | None = None
+            if raw_runner.strip():
+                try:
+                    q_runner_dir = _validate_runner_dir(raw_runner)
+                except ValueError:
+                    q_runner_dir = None
+            self._send_json({"ok": True, **_QUEUE_MANAGER.get_snapshot(runner_dir=q_runner_dir)})
             return
 
         if parsed.path == "/api/queue/settings":
@@ -1308,6 +1441,18 @@ class LocalServerHandler(BaseHTTPRequestHandler):
             except OSError as exc:
                 self._send_json({"ok": False, "error": f"PowerShell 起動失敗: {exc}"}, HTTPStatus.INTERNAL_SERVER_ERROR)
                 return
+            _QUEUE_MANAGER.record_external_launch(
+                runner_dir,
+                batch_id,
+                batch_path,
+                body.get("batch"),
+                vm_profiles=vm_profiles,
+                storage_mode=storage_mode,
+                retry_forever=retry_forever,
+                vm_retry_interval_sec=vm_retry_interval_sec,
+                output_dir=output_dir,
+                launcher_path=ps1_path,
+            )
             self._send_json(
                 {
                     "ok": True,

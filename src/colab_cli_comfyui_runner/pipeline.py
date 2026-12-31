@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+from datetime import datetime, timedelta, timezone
 import logging
 import os
 from pathlib import Path
@@ -60,6 +61,73 @@ from colab_cli_comfyui_runner.workflow import inject_workflow_params, resolve_jo
 logger = logging.getLogger(__name__)
 
 _CONSECUTIVE_FAILURE_LIMIT = 2
+_LIVE_STATUS_RELPATH = Path("state") / "live_status.json"
+_LAST_GPU_RELPATH = Path("state") / "last_gpu.json"
+
+
+def _is_unallocated_503(exc: Exception) -> bool:
+    """HTTP 503 等の未割当エラー（VM未作成が明白なケース）かどうかを判定する。"""
+    msg = str(exc).lower()
+    return "503" in msg or "service unavailable" in msg or "no backends" in msg
+
+
+def _reorder_vm_profiles_by_last_success(
+    vm_profiles: Sequence[tuple[str, bool]],
+    base_dir: Path | None,
+) -> list[tuple[str, bool]]:
+    """直近成功した GPU プロファイルが候補に含まれていれば先頭へ寄せる。"""
+    profiles = list(vm_profiles)
+    if base_dir is None or len(profiles) <= 1:
+        return profiles
+    path = base_dir / _LAST_GPU_RELPATH
+    if not path.is_file():
+        return profiles
+    try:
+        raw = read_json_file(path)
+    except Exception:  # noqa: BLE001
+        return profiles
+    last_gpu = raw.get("gpu")
+    last_hm = raw.get("high_mem")
+    if not isinstance(last_gpu, str) or not isinstance(last_hm, bool):
+        return profiles
+    preferred = (last_gpu, last_hm)
+    if preferred in profiles and profiles[0] != preferred:
+        profiles.remove(preferred)
+        profiles.insert(0, preferred)
+        logger.info("直近成功した GPU プロファイルを先頭へ優先配置しました: gpu=%s, high_mem=%s", last_gpu, last_hm)
+    return profiles
+
+
+def _record_last_success_gpu(base_dir: Path | None, gpu: str, high_mem: bool) -> None:
+    if base_dir is None:
+        return
+    try:
+        atomic_write_json(
+            base_dir / _LAST_GPU_RELPATH,
+            {
+                "gpu": gpu,
+                "high_mem": high_mem,
+                "label": f"{gpu}:hm" if high_mem else gpu,
+                "updated_at": utc_now_iso(),
+            },
+        )
+    except OSError as exc:
+        logger.debug("last_gpu.json 保存をスキップしました: %s", exc)
+
+
+def _write_live_status(base_dir: Path, payload: dict[str, Any]) -> None:
+    """UI 向けの軽量ライブ状態 (`state/live_status.json`) を原子更新する（失敗時は処理継続）。"""
+    data = {
+        "schema_version": "1.0",
+        "updated_at": utc_now_iso(),
+        **payload,
+    }
+    try:
+        atomic_write_json(base_dir / _LIVE_STATUS_RELPATH, data)
+    except OSError as exc:
+        logger.debug("live_status.json 更新をスキップしました: %s", exc)
+
+
 _MAX_STOP_RETRIES = 3
 _MAX_API_TRANSIENT_RETRIES = 3
 _JOB_HEARTBEAT_INTERVAL_SEC = 60.0
@@ -248,6 +316,8 @@ def provision_vm_and_tunnel(
     vm_retry_interval_sec: int = 300,
     cancel_event: threading.Event | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
+    status_callback: Callable[[dict[str, Any]], None] | None = None,
+    base_dir: Path | None = None,
 ) -> tuple[VmSessionDto, ExecutionLock]:
     """`F-002`: `colab new` 直前にロックへ `session_name` を記録し、VM起動・Driveマウント・SSH転送を行う。
 
@@ -276,12 +346,13 @@ def provision_vm_and_tunnel(
     if not vm_profiles:
         raise VmProvisionError("試行可能な GPU プロファイル候補が空です。")
 
+    ordered_profiles = _reorder_vm_profiles_by_last_success(vm_profiles, base_dir)
     updated_lock = lock_manager.update_session_name(lock, session_name)
     last_exc: VmProvisionError | None = None
     round_num = 1
     while True:
         last_exc = None
-        for gpu, high_mem in vm_profiles:
+        for gpu, high_mem in ordered_profiles:
             if cancel_event is not None and cancel_event.is_set():
                 raise KeyboardInterrupt
             try:
@@ -292,8 +363,32 @@ def provision_vm_and_tunnel(
                     gpu,
                     high_mem,
                 )
+                if status_callback is not None:
+                    gpu_label = f"{gpu}:hm" if high_mem else gpu
+                    status_callback(
+                        {
+                            "phase": "vm_provisioning",
+                            "trying_gpu": gpu_label,
+                            "round": round_num,
+                            "next_retry_at": None,
+                            "last_message": f"{gpu_label} を確保中 (round {round_num})",
+                        }
+                    )
                 colab.new_session(session_name, gpu=gpu, high_mem=high_mem)
                 logger.info("Colab VM 起動完了: session=%s, gpu=%s, high_mem=%s", session_name, gpu, high_mem)
+                _record_last_success_gpu(base_dir, gpu, high_mem)
+                if status_callback is not None:
+                    gpu_label = f"{gpu}:hm" if high_mem else gpu
+                    status_callback(
+                        {
+                            "phase": "vm_ready",
+                            "connected_gpu": gpu_label,
+                            "trying_gpu": gpu_label,
+                            "round": round_num,
+                            "next_retry_at": None,
+                            "last_message": f"{gpu_label} 接続完了 (round {round_num})",
+                        }
+                    )
                 last_exc = None
                 break
             except VmProvisionError as exc:
@@ -304,11 +399,17 @@ def provision_vm_and_tunnel(
                     high_mem,
                     exc,
                 )
-                try:
-                    if session_name in colab.list_sessions():
-                        colab.stop_session(session_name)
-                except Exception as stop_exc:
-                    logger.warning("失敗後のセッション掃除に失敗しました (%s): %s", session_name, stop_exc)
+                if _is_unallocated_503(exc):
+                    logger.debug(
+                        "HTTP 503 未割当のため失敗後の list_sessions() 掃除をスキップします (%s)",
+                        session_name,
+                    )
+                else:
+                    try:
+                        if session_name in colab.list_sessions():
+                            colab.stop_session(session_name)
+                    except Exception as stop_exc:
+                        logger.warning("失敗後のセッション掃除に失敗しました (%s): %s", session_name, stop_exc)
         if last_exc is None:
             break
         if not retry_forever:
@@ -318,6 +419,19 @@ def provision_vm_and_tunnel(
             round_num,
             vm_retry_interval_sec,
         )
+        if status_callback is not None:
+            next_dt = (datetime.now(timezone.utc) + timedelta(seconds=vm_retry_interval_sec)).astimezone()
+            status_callback(
+                {
+                    "phase": "vm_retry_wait",
+                    "round": round_num,
+                    "trying_gpu": None,
+                    "retry_interval_sec": vm_retry_interval_sec,
+                    "next_retry_at": next_dt.isoformat(timespec="seconds"),
+                    "last_error": str(last_exc)[:300],
+                    "last_message": f"全GPU割当失敗 (round {round_num}) / {vm_retry_interval_sec}秒後に再試行",
+                }
+            )
         remaining = float(vm_retry_interval_sec)
         while remaining > 0:
             if cancel_event is not None and cancel_event.is_set():
@@ -599,6 +713,17 @@ def teardown_and_audit(
     final_status: Literal["completed", "aborted"] = "aborted" if (had_error or stop_failed) else "completed"
     exec_log.status = final_status
     atomic_write_json(log_path, exec_log.to_dict())
+    _write_live_status(
+        log_path.parent.parent,
+        {
+            "batch_id": exec_log.batch_id,
+            "execution_id": exec_log.execution_id,
+            "session_name": session_name,
+            "pid": os.getpid(),
+            "phase": final_status,
+            "last_message": "バッチ完了" if final_status == "completed" else "バッチ中断",
+        },
+    )
 
     cu_consumed = (
         round(exec_log.cu_before - cu_after, 4) if (exec_log.cu_before is not None and cu_after is not None) else None
@@ -750,6 +875,20 @@ def run_batch_pipeline(
     try:
         exec_log.status = "vm_provisioning"
         atomic_write_json(log_path, exec_log.to_dict())
+
+        def _emit_live(fields: dict[str, Any]) -> None:
+            _write_live_status(
+                request.base_dir,
+                {
+                    "batch_id": batch_spec.batch_id,
+                    "execution_id": preflight.execution_id,
+                    "session_name": session_name,
+                    "pid": os.getpid(),
+                    **fields,
+                },
+            )
+
+        _emit_live({"phase": "vm_provisioning", "last_message": "Colab VM 割当を開始しています"})
         vm_started = True
         vm_session, active_lock = provision_vm_and_tunnel(
             session_name=session_name,
@@ -765,11 +904,14 @@ def run_batch_pipeline(
             retry_forever=request.retry_forever,
             vm_retry_interval_sec=request.vm_retry_interval_sec,
             cancel_event=cancel_requested,
+            status_callback=_emit_live,
+            base_dir=request.base_dir,
         )
         tunnel_handle = vm_session.tunnel_handle
 
         exec_log.status = "env_restoring"
         atomic_write_json(log_path, exec_log.to_dict())
+        _emit_live({"phase": "env_restoring", "last_message": "Colab VM へ環境復元・モデル準備を実行中"})
         api_client = client_factory(request.local_port)
         model_dir = request.base_dir / "workflows" / batch_spec.model_name
         tunnel_handle = deliver_and_restore_env(
@@ -813,6 +955,20 @@ def run_batch_pipeline(
             record.seed = int(resolved_params["seed"])
             record.status = "submitted"
             atomic_write_json(log_path, exec_log.to_dict())
+            _write_live_status(
+                request.base_dir,
+                {
+                    "batch_id": batch_spec.batch_id,
+                    "execution_id": preflight.execution_id,
+                    "session_name": session_name,
+                    "pid": os.getpid(),
+                    "phase": "running",
+                    "current_job": job.job_id,
+                    "job_index": idx + 1,
+                    "job_count": len(batch_spec.jobs),
+                    "last_message": f"ジョブ {idx + 1}/{len(batch_spec.jobs)} を実行中: {job.job_id}",
+                },
+            )
 
             try:
                 result = submit_and_monitor_job(

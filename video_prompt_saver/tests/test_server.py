@@ -241,7 +241,10 @@ class VideoPromptSaverServerTest(unittest.TestCase):
             item1 = qm.enqueue(runner, self._make_batch("b_01"))
             item2 = qm.enqueue(runner, self._make_batch("b_02"))
             item3 = qm.enqueue(runner, self._make_batch("b_03"), position="head")
-            self.assertEqual([i["batch_id"] for i in qm.get_snapshot()["items"]], ["b_03", "b_01", "b_02"])
+            self.assertEqual(
+                [i["batch_id"] for i in qm.get_snapshot(include_external=False)["items"]],
+                ["b_03", "b_01", "b_02"],
+            )
 
             # 接続待ち・実行中でも tick は起動せずキューを保持する
             snap = qm.tick()
@@ -250,12 +253,18 @@ class VideoPromptSaverServerTest(unittest.TestCase):
 
             # 並び替え・キャンセル・再読み込み永続化
             qm.reorder(item2["id"], "up")
-            self.assertEqual([i["batch_id"] for i in qm.get_snapshot()["items"]], ["b_03", "b_02", "b_01"])
+            self.assertEqual(
+                [i["batch_id"] for i in qm.get_snapshot(include_external=False)["items"]],
+                ["b_03", "b_02", "b_01"],
+            )
             qm.cancel(item1["id"])
-            self.assertEqual(qm.get_snapshot()["counts"]["cancelled"], 1)
+            self.assertEqual(qm.get_snapshot(include_external=False)["counts"]["cancelled"], 1)
 
             qm_reloaded = server.QueueManager(queue_path=qpath)
-            self.assertEqual([i["id"] for i in qm_reloaded.get_snapshot()["items"]], [item3["id"], item2["id"], item1["id"]])
+            self.assertEqual(
+                [i["id"] for i in qm_reloaded.get_snapshot(include_external=False)["items"]],
+                [item3["id"], item2["id"], item1["id"]],
+            )
 
     def test_queue_dispatch_completion_and_on_failure_pause(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -314,6 +323,73 @@ class VideoPromptSaverServerTest(unittest.TestCase):
                 qm.update_settings({"max_queue_items": 0})
             with self.assertRaises(ValueError):
                 qm.update_settings({"default_vm_profiles": "A100; whoami"})
+
+    def test_queue_snapshot_shows_external_running_batch_and_single_launch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runner = self._make_fake_runner(root / "runner")
+            qm = server.QueueManager(
+                queue_path=root / "queue.json",
+                status_getter=lambda _r: {
+                    "is_running": True,
+                    "state": "running",
+                    "phase": "vm_provisioning",
+                    "batch_id": "ext_batch_01",
+                    "job_count": 8,
+                    "started_at": "2026-12-30T09:24:16+09:00",
+                },
+            )
+            snap = qm.get_snapshot(runner_dir=runner)
+            self.assertEqual(snap["counts"]["waiting_connection"], 1)
+            self.assertEqual(snap["items"][0]["batch_id"], "ext_batch_01")
+            self.assertTrue(snap["items"][0]["external"])
+            self.assertEqual(snap["items"][0]["job_count"], 8)
+
+            batch_path = runner / "tmp_script" / "ext_batch_01.json"
+            batch_path.parent.mkdir(parents=True, exist_ok=True)
+            batch_path.write_text("{}", encoding="utf-8")
+            qm.record_external_launch(runner, "ext_batch_01", batch_path, self._make_batch("ext_batch_01"))
+            snap_after = qm.get_snapshot(runner_dir=runner)
+            self.assertEqual(snap_after["counts"]["waiting_connection"], 1)
+            self.assertFalse(snap_after["items"][0].get("external", False))
+
+    def test_get_live_status_reads_live_status_json_and_skips_cim(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            runner = self._make_fake_runner(Path(tmp))
+            (runner / "state").mkdir()
+            (runner / "logs").mkdir()
+            (runner / "state" / "active_batch.lock").write_text(
+                json.dumps({"batch_id": "b_fast", "pid": 12345, "session_name": "ccr-fast"}),
+                encoding="utf-8",
+            )
+            (runner / "state" / "live_status.json").write_text(
+                json.dumps(
+                    {
+                        "batch_id": "b_fast",
+                        "phase": "vm_retry_wait",
+                        "trying_gpu": "L4",
+                        "round": 3,
+                        "last_message": "L4 を確保中 (round 3)",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            cim_called = False
+
+            def _should_not_run() -> str | None:
+                nonlocal cim_called
+                cim_called = True
+                return "colab.exe"
+
+            st = server.get_live_status(
+                runner,
+                active_command_getter=_should_not_run,
+                pid_alive_checker=lambda _pid: True,
+            )
+            self.assertFalse(cim_called)
+            self.assertEqual(st["trying_gpu"], "L4")
+            self.assertEqual(st["round"], 3)
+            self.assertEqual(st["last_message"], "L4 を確保中 (round 3)")
 
 
 if __name__ == "__main__":

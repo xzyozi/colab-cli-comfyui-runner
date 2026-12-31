@@ -293,6 +293,7 @@ def test_tc_l1_011_vm_profile_fallback_above_l4_only(sample_workspace: Path) -> 
     assert new_calls == [("A100", False), ("G4", False)]
 
     # 全上位プロファイル失敗時は L4 等へ落とさず ERR-VM-PROVISION で安全中断
+    (sample_workspace / "state" / "last_gpu.json").unlink(missing_ok=True)
     colab_all_fail = FakeColabCliRunner(
         cu_balances=[100.0, 100.0],
         failing_new_profiles={("A100", False), ("G4", False), ("A100", True)},
@@ -424,3 +425,75 @@ def test_verify_hf_assets_accessible() -> None:
         pytest.raises(JobValidationError, match="最小要件未満"),
     ):
         verify_hf_assets_accessible([asset], http_client=client)
+
+
+def test_provision_skips_list_sessions_on_503_and_prioritizes_last_gpu(tmp_path: Path) -> None:
+    """503 未割当時は list_sessions() をスキップし、直近成功 GPU を先頭へ優先配置すること。"""
+    from colab_cli_comfyui_runner.dao import LockManager, atomic_write_json
+    from colab_cli_comfyui_runner.errors import VmProvisionError
+    from colab_cli_comfyui_runner.pipeline import provision_vm_and_tunnel
+
+    state_dir = tmp_path / "state"
+    state_dir.mkdir(parents=True)
+    atomic_write_json(state_dir / "last_gpu.json", {"gpu": "L4", "high_mem": False})
+
+    attempts: list[tuple[str, bool]] = []
+    list_calls = 0
+
+    class _FakeColab:
+        def get_usage(self, *, timeout_sec: int = 30) -> float:
+            return 100.0
+
+        def new_session(
+            self,
+            session_name: str,
+            *,
+            gpu: str = "A100",
+            high_mem: bool = False,
+            timeout_sec: int = 180,
+        ) -> None:
+            attempts.append((gpu, high_mem))
+            if gpu == "L4":
+                raise VmProvisionError("HTTP 503 Service Unavailable")
+
+        def list_sessions(self, *, timeout_sec: int = 30) -> set[str]:
+            nonlocal list_calls
+            list_calls += 1
+            return set()
+
+        def stop_session(self, session_name: str, *, timeout_sec: int = 60) -> None:
+            return None
+
+        def drivemount(self, session_name: str, *, timeout_sec: int = 300) -> None:
+            return None
+
+    class _FakeSsh:
+        def deliver_files(self, *_a: Any, **_kw: Any) -> None:
+            return None
+
+        def run_remote_setup(self, *_a: Any, **_kw: Any) -> None:
+            return None
+
+        def start_tunnel(self, *_a: Any, **_kw: Any) -> Any:
+            return None
+
+    lock_mgr = LockManager(state_dir / "active_batch.lock")
+    lock = lock_mgr.acquire("b_opt", has_active_session=lambda _s: False)
+    provision_vm_and_tunnel(
+        session_name="ccr-opt",
+        local_port=8188,
+        ssh_key_path=tmp_path / "id_ed25519",
+        lock=lock,
+        lock_manager=lock_mgr,
+        colab=_FakeColab(),
+        ssh=_FakeSsh(),
+        vm_profiles=(("A100", False), ("L4", False), ("G4", False)),
+        start_tunnel=False,
+        skip_drivemount=True,
+        base_dir=tmp_path,
+    )
+    assert attempts == [("L4", False), ("A100", False)]
+    assert list_calls == 0
+    saved = json.loads((state_dir / "last_gpu.json").read_text(encoding="utf-8"))
+    assert saved["gpu"] == "A100"
+    assert saved["high_mem"] is False
