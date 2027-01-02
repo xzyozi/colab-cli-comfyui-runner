@@ -90,6 +90,50 @@
         };
 
         const ASPECT_RATIOS = ['9:16', '16:9', '3:4', '4:3', '1:1'];
+        const ASPECT_PRESETS = [
+            { ratio: '9:16', val: 9 / 16, width: 768, height: 1344 },
+            { ratio: '3:4',  val: 3 / 4,  width: 896, height: 1152 },
+            { ratio: '1:1',  val: 1,      width: 1024, height: 1024 },
+            { ratio: '4:3',  val: 4 / 3,  width: 1152, height: 896 },
+            { ratio: '16:9', val: 16 / 9, width: 1344, height: 768 }
+        ];
+        const detectNearestAspectPreset = (w, h) => {
+            if (!w || !h || w <= 0 || h <= 0) return ASPECT_PRESETS[0];
+            const r = w / h;
+            let best = ASPECT_PRESETS[0];
+            let bestDiff = Infinity;
+            for (const p of ASPECT_PRESETS) {
+                const diff = Math.abs(Math.log(r / p.val));
+                if (diff < bestDiff) { bestDiff = diff; best = p; }
+            }
+            return best;
+        };
+        const readMediaDimensions = (file) => new Promise((resolve) => {
+            if (!file) { resolve(null); return; }
+            const url = URL.createObjectURL(file);
+            const cleanup = () => { try { URL.revokeObjectURL(url); } catch (_) {} };
+            const isVid = /^video\//.test(file.type) || /\.(mp4|webm|mov|mkv)$/i.test(file.name || '');
+            if (isVid) {
+                const v = document.createElement('video');
+                v.preload = 'metadata';
+                v.onloadedmetadata = () => {
+                    const out = (v.videoWidth && v.videoHeight) ? { width: v.videoWidth, height: v.videoHeight } : null;
+                    cleanup();
+                    resolve(out);
+                };
+                v.onerror = () => { cleanup(); resolve(null); };
+                v.src = url;
+            } else {
+                const img = new Image();
+                img.onload = () => {
+                    const out = (img.naturalWidth && img.naturalHeight) ? { width: img.naturalWidth, height: img.naturalHeight } : null;
+                    cleanup();
+                    resolve(out);
+                };
+                img.onerror = () => { cleanup(); resolve(null); };
+                img.src = url;
+            }
+        });
         const REF_LAYOUT_MODES = ['Single (I2V)', 'Mode 4 (1344x832)', 'Mode 0 (1408x896)', 'Mode 1 (1024x1024)', 'Other'];
         const SLOT_REGEX = /\{([^{}|]+(?:\|[^{}|]+)+)\}/;
         const MAX_CARTESIAN_VARIANTS = 256;
@@ -1353,6 +1397,12 @@
                         setMediaFile(f);
                         setPreviewUrl(URL.createObjectURL(f));
                         if (!title) setTitle(f.name.replace(/\.[^.]+$/, ''));
+                        const dims = await readMediaDimensions(f);
+                        if (dims) {
+                            const preset = detectNearestAspectPreset(dims.width, dims.height);
+                            setAspectRatio(preset.ratio);
+                            onNotify(`元サイズ ${dims.width}×${dims.height} に合わせて比率を ${preset.ratio} に設定しました`);
+                        }
                     }
                 }
             };
@@ -2137,26 +2187,47 @@
                 try {
                     const handle = await window.showDirectoryPicker({ mode: 'read' });
                     const found = [];
+                    let firstFileHandle = null;
                     for await (const [name, entry] of handle.entries()) {
                         if (entry.kind === 'file' && /\.(png|jpe?g|webp)$/i.test(name)) {
                             found.push(name);
+                            if (!firstFileHandle) firstFileHandle = entry;
                         }
                     }
                     found.sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase()));
                     setImageNames(found);
-                    onNotify(`フォルダ "${handle.name}" から画像 ${found.length} 件を取得しました`);
+                    let aspectMsg = '';
+                    if (found.length > 0 && firstFileHandle) {
+                        try {
+                            const targetHandle = await handle.getFileHandle(found[0]);
+                            const firstFile = await targetHandle.getFile();
+                            const dims = await readMediaDimensions(firstFile);
+                            if (dims) {
+                                const preset = detectNearestAspectPreset(dims.width, dims.height);
+                                setCfg(prev => ({ ...prev, width: preset.width, height: preset.height }));
+                                aspectMsg = ` / 比率自動調整: ${preset.width}×${preset.height} (${preset.ratio})`;
+                            }
+                        } catch (_) {}
+                    }
+                    onNotify(`フォルダ "${handle.name}" から画像 ${found.length} 件を取得しました${aspectMsg}`);
                 } catch (err) {
                     if (err?.name !== 'AbortError') onNotify('画像フォルダの読み込みに失敗しました');
                 }
             };
 
-            const handleImageFilesPicked = (fileList) => {
-                const names = Array.from(fileList || [])
-                    .map(f => f.name)
-                    .filter(n => /\.(png|jpe?g|webp)$/i.test(n));
+            const handleImageFilesPicked = async (fileList) => {
+                const imgFiles = Array.from(fileList || []).filter(f => /\.(png|jpe?g|webp)$/i.test(f.name));
+                const names = imgFiles.map(f => f.name);
                 if (names.length === 0) return;
                 setImageNames(prev => Array.from(new Set([...prev, ...names])).sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase())));
-                onNotify(`画像 ${names.length} 件を追加しました`);
+                let aspectMsg = '';
+                const dims = await readMediaDimensions(imgFiles[0]);
+                if (dims) {
+                    const preset = detectNearestAspectPreset(dims.width, dims.height);
+                    setCfg(prev => ({ ...prev, width: preset.width, height: preset.height }));
+                    aspectMsg = ` / 比率自動調整: ${preset.width}×${preset.height} (${preset.ratio})`;
+                }
+                onNotify(`画像 ${names.length} 件を追加しました${aspectMsg}`);
             };
 
             const addManualImages = () => {
@@ -3662,7 +3733,7 @@
                         totalCount={filteredItems.length}
                     />
 
-                    {activeTab === 'batch' ? (
+                    <div className={activeTab === 'batch' ? '' : 'hidden'}>
                         <BatchView
                             items={items}
                             isConnected={!!rootHandle}
@@ -3670,7 +3741,8 @@
                             onNotify={notify}
                             onQueueUpdated={(data) => { setQueueData(data); setQueueServerOnline(true); }}
                         />
-                    ) : activeTab === 'queue' ? (
+                    </div>
+                    <div className={activeTab === 'queue' ? '' : 'hidden'}>
                         <QueueView
                             serverUrl={serverUrl}
                             queueData={queueData}
@@ -3680,7 +3752,8 @@
                             onNotify={notify}
                             onGoBatch={() => setActiveTab('batch')}
                         />
-                    ) : (
+                    </div>
+                    <div className={activeTab === 'manage' ? '' : 'hidden'}>
                         <>
                             <PromptForm
                                 onSave={handleSave}
@@ -3713,7 +3786,7 @@
                                 </div>
                             )}
                         </>
-                    )}
+                    </div>
 
                     {activeItem && (
                         <DetailModal
