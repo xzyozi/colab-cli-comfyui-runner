@@ -1170,6 +1170,92 @@
             const [seed, setSeed] = React.useState('');
             const [tagsText, setTagsText] = React.useState('');
             const [notes, setNotes] = React.useState('');
+            const [isAnalyzingVideo, setIsAnalyzingVideo] = React.useState(false);
+            const [analyzeFrames, setAnalyzeFrames] = React.useState(5);
+            const [analyzeModel, setAnalyzeModel] = React.useState(() => {
+                try {
+                    const saved = JSON.parse(localStorage.getItem(OLLAMA_CONFIG_KEY) || '{}');
+                    return saved.visionModel || 'qwen3.5:4b';
+                } catch (_) {
+                    return 'qwen3.5:4b';
+                }
+            });
+            const [analyzeThink, setAnalyzeThink] = React.useState(false);
+            const [analyzeStats, setAnalyzeStats] = React.useState(null);
+
+            const handleAnalyzeVideo = async () => {
+                if (!mediaFile || !isVideoFilename(mediaFile.name)) {
+                    onNotify('先に動画ファイルを添付してください');
+                    return;
+                }
+                const serverUrl = window.location.protocol === 'http:' ? window.location.origin : 'http://127.0.0.1:8787';
+                setIsAnalyzingVideo(true);
+                setAnalyzeStats(null);
+                try {
+                    const dataUrl = await new Promise((resolve, reject) => {
+                        const reader = new FileReader();
+                        reader.onload = () => resolve(reader.result);
+                        reader.onerror = () => reject(new Error('動画ファイルの読み込みに失敗しました'));
+                        reader.readAsDataURL(mediaFile);
+                    });
+                    let ollamaUrl = 'http://127.0.0.1:11434';
+                    try {
+                        const saved = JSON.parse(localStorage.getItem(OLLAMA_CONFIG_KEY) || '{}');
+                        if (saved.baseUrl) ollamaUrl = saved.baseUrl;
+                        localStorage.setItem(OLLAMA_CONFIG_KEY, JSON.stringify({ ...saved, visionModel: analyzeModel }));
+                    } catch (_) {}
+                    const res = await fetch(`${serverUrl}/api/video/analyze`, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({
+                            filename: mediaFile.name,
+                            video_base64: dataUrl,
+                            model_type: modelType,
+                            ollama_model: analyzeModel.trim() || 'qwen3.5:4b',
+                            ollama_url: ollamaUrl,
+                            num_frames: Number(analyzeFrames) || 5,
+                            max_side: 640,
+                            think: Boolean(analyzeThink)
+                        })
+                    });
+                    const data = await res.json();
+                    if (!res.ok || !data.ok) {
+                        onNotify(`動画解析失敗: ${data.error || res.status}`);
+                        return;
+                    }
+                    if (data.duration_sec) {
+                        setDurationSec(Math.max(1, Math.round(Number(data.duration_sec))));
+                    }
+                    if (MODEL_SECTIONS[modelType] && data.sections && typeof data.sections === 'object') {
+                        const nextSections = { ...sections };
+                        Object.entries(data.sections).forEach(([k, v]) => {
+                            if (typeof v === 'string') nextSections[k] = v;
+                        });
+                        setSections(nextSections);
+                        setRawPrompt(serializeSections(modelType, nextSections));
+                        setInputMode('sections');
+                    } else if (data.raw_prompt) {
+                        setRawPrompt(data.raw_prompt);
+                        if (MODEL_SECTIONS[modelType]) {
+                            setSections(parseSectionsFromRaw(modelType, data.raw_prompt));
+                        }
+                    }
+                    if (!title) {
+                        setTitle(mediaFile.name.replace(/\.[^.]+$/, ''));
+                    }
+                    setAnalyzeStats({
+                        extract_sec: data.extract_sec,
+                        inference_sec: data.inference_sec,
+                        elapsed_sec: data.elapsed_sec,
+                        frame_count: data.frame_count
+                    });
+                    onNotify(`動画解析完了 (${data.elapsed_sec}s / ${data.frame_count}枚)`);
+                } catch (err) {
+                    onNotify(`動画解析エラー: ${err.message}（start_ui.ps1 と Ollama の起動を確認してください）`);
+                } finally {
+                    setIsAnalyzingVideo(false);
+                }
+            };
             const [mediaFile, setMediaFile] = React.useState(null);
             const [previewUrl, setPreviewUrl] = React.useState(null);
             const [showTplMenu, setShowTplMenu] = React.useState(false);
@@ -1493,11 +1579,62 @@
                                         )}
                                     </label>
                                     {previewUrl && (
-                                        <div className="mt-2 flex justify-center">
+                                        <div className="mt-2 flex flex-col items-center gap-2">
                                             {isVideoFilename(mediaFile?.name) ? (
                                                 <video src={previewUrl} controls muted className="max-h-40 rounded" />
                                             ) : (
                                                 <img src={previewUrl} alt="preview" className="max-h-40 rounded object-contain" />
+                                            )}
+                                            {isVideoFilename(mediaFile?.name) && (
+                                                <div className="w-full p-2.5 rounded-lg bg-indigo-50/70 dark:bg-indigo-950/40 border border-indigo-200 dark:border-indigo-800 space-y-2 text-left">
+                                                    <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                                                        <label className="flex items-center gap-1 text-gray-700 dark:text-gray-200">
+                                                            <span>枚数</span>
+                                                            <select
+                                                                value={analyzeFrames}
+                                                                onChange={e => setAnalyzeFrames(Number(e.target.value))}
+                                                                className="px-1.5 py-0.5 rounded border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-800 font-mono"
+                                                            >
+                                                                <option value={4}>4</option>
+                                                                <option value={5}>5</option>
+                                                                <option value={6}>6</option>
+                                                                <option value={8}>8</option>
+                                                            </select>
+                                                        </label>
+                                                        <label className="flex items-center gap-1 text-gray-700 dark:text-gray-200 flex-1 min-w-[120px]">
+                                                            <span>VLM</span>
+                                                            <input
+                                                                type="text"
+                                                                value={analyzeModel}
+                                                                onChange={e => setAnalyzeModel(e.target.value)}
+                                                                className="w-full px-1.5 py-0.5 rounded border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-800 font-mono"
+                                                            />
+                                                        </label>
+                                                        <label className="flex items-center gap-1 text-gray-600 dark:text-gray-300 cursor-pointer">
+                                                            <input
+                                                                type="checkbox"
+                                                                checked={!analyzeThink}
+                                                                onChange={e => setAnalyzeThink(!e.target.checked)}
+                                                                className="accent-indigo-600"
+                                                            />
+                                                            <span>高速(思考OFF)</span>
+                                                        </label>
+                                                    </div>
+                                                    <button
+                                                        type="button"
+                                                        disabled={isAnalyzingVideo}
+                                                        onClick={handleAnalyzeVideo}
+                                                        className="w-full px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold disabled:opacity-50 flex items-center justify-center gap-1.5"
+                                                    >
+                                                        <i className={`fas ${isAnalyzingVideo ? 'fa-spinner fa-spin' : 'fa-magic'}`}></i>
+                                                        <span>{isAnalyzingVideo ? '動画を解析中 (ffmpeg + Ollama)...' : 'この動画を解析してプロンプト生成'}</span>
+                                                    </button>
+                                                    {analyzeStats && (
+                                                        <div className="text-[10px] font-mono text-indigo-700 dark:text-indigo-300 text-center">
+                                                            完了: 抽出 {analyzeStats.extract_sec}s / 推論 {analyzeStats.inference_sec}s / 計 {analyzeStats.elapsed_sec}s ({analyzeStats.frame_count}枚)
+                                                        </div>
+                                                    )}
+                                                </div>
                                             )}
                                         </div>
                                     )}

@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 from datetime import datetime, timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -20,9 +21,13 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
+import time
 from typing import Any
+from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlparse
+import urllib.request
 import webbrowser
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -1101,6 +1106,289 @@ class QueueManager:
 
 _QUEUE_MANAGER = QueueManager()
 
+DEFAULT_VISION_MODEL = "qwen3.5:4b"
+DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434"
+_MAX_VIDEO_UPLOAD_BYTES = 100 * 1024 * 1024
+_DURATION_RE = re.compile(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)")
+
+
+def _resolve_ffmpeg_exe() -> str | None:
+    return shutil.which("ffmpeg")
+
+
+def _validate_local_ollama_url(raw_url: str) -> str:
+    cleaned = (raw_url or DEFAULT_OLLAMA_URL).strip().rstrip("/")
+    parsed = urlparse(cleaned)
+    if parsed.scheme not in {"http", "https"} or parsed.hostname not in {"127.0.0.1", "localhost"}:
+        raise ValueError("セキュリティのため ollama_url は 127.0.0.1 または localhost のみ指定できます。")
+    return cleaned
+
+
+def _probe_video_duration_sec(video_path: Path, ffmpeg_bin: str) -> float:
+    ffprobe_bin = shutil.which("ffprobe")
+    if ffprobe_bin:
+        try:
+            proc = subprocess.run(
+                [
+                    ffprobe_bin,
+                    "-v",
+                    "error",
+                    "-show_entries",
+                    "format=duration",
+                    "-of",
+                    "default=noprint_wrappers=1:nokey=1",
+                    str(video_path),
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=15,
+                check=False,
+            )
+            val = float((proc.stdout or "").strip())
+            if val > 0:
+                return val
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            pass
+    try:
+        proc = subprocess.run(
+            [ffmpeg_bin, "-i", str(video_path)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+            check=False,
+        )
+        m = _DURATION_RE.search((proc.stderr or "") + "\n" + (proc.stdout or ""))
+        if m:
+            hours, mins, secs = int(m.group(1)), int(m.group(2)), float(m.group(3))
+            total = hours * 3600 + mins * 60 + secs
+            if total > 0:
+                return total
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        pass
+    return 5.0
+
+
+def extract_video_keyframes(
+    video_path: Path,
+    out_dir: Path,
+    *,
+    num_frames: int = 5,
+    max_side: int = 640,
+    ffmpeg_bin: str | None = None,
+) -> tuple[list[Path], float]:
+    """`ffmpeg` で動画から等間隔の縮小キーフレーム JPEG を抽出する。"""
+    exe = ffmpeg_bin or _resolve_ffmpeg_exe()
+    if not exe:
+        raise RuntimeError("ffmpeg が見つかりません。PATH に ffmpeg を追加してください。")
+    duration = _probe_video_duration_sec(video_path, exe)
+    count = max(2, min(int(num_frames), 12))
+    side = max(256, min(int(max_side), 1280))
+    out_dir.mkdir(parents=True, exist_ok=True)
+    frames: list[Path] = []
+    for idx in range(count):
+        ratio = 0.05 + (0.90 * idx / (count - 1))
+        ts = max(0.0, duration * ratio)
+        out_path = out_dir / f"frame_{idx + 1:02d}.jpg"
+        proc = subprocess.run(
+            [
+                exe,
+                "-y",
+                "-ss",
+                f"{ts:.3f}",
+                "-i",
+                str(video_path),
+                "-frames:v",
+                "1",
+                "-vf",
+                f"scale='min({side},iw)':'min({side},ih)':force_original_aspect_ratio=decrease",
+                "-q:v",
+                "4",
+                str(out_path),
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+            check=False,
+        )
+        if proc.returncode == 0 and out_path.is_file() and out_path.stat().st_size > 0:
+            frames.append(out_path)
+    if not frames:
+        raise RuntimeError("ffmpeg でキーフレームを抽出できませんでした。動画形式を確認してください。")
+    return frames, round(duration, 2)
+
+
+def build_video_analysis_prompt(model_type: str, duration_sec: float, num_frames: int) -> str:
+    """選択中モデル形式の構造化 JSON を出力させる VLM プロンプトを構築する。"""
+    dur_str = f"{duration_sec:.1f}"
+    if model_type == "minimax_h3_ref2va":
+        schema = (
+            '{"sections": {'
+            '"subject_definitions": "...", '
+            '"summary": "...", '
+            '"retention_analysis": "...", '
+            '"detailed_description": "...", '
+            '"overall_soundscape": "...", '
+            '"non_diegetic_music": "N/A"'
+            "}}"
+        )
+        guide = (
+            "MiniMax H3 Ref2VA 形式。"
+            "`detailed_description` は `[Shot 1] (00:00.000-00:XX.XXX)` 形式で"
+            "時系列の動作・カメラワーク・表情変化を記述。"
+            "外観の過剰説明より、動作・リズム・ライティング・物理挙動を中心に書く。"
+        )
+    elif model_type == "minimax_h3_i2v":
+        schema = (
+            '{"sections": {'
+            '"alignment": "For the target video, at 0.00 seconds, '
+            '<Picture 1> is fully referenced as the opening frame.", '
+            '"integrated_multimodal_description": "...", '
+            '"overall_soundscape": "...", '
+            '"non_diegetic_music": "N/A"'
+            "}}"
+        )
+        guide = (
+            "MiniMax H3 I2V (FL2VA) 形式。"
+            "`integrated_multimodal_description` は `[Shot 1] (00:00.000-00:XX.XXX)` 形式で"
+            "英語で時系列の動作・カメラ・光を描写。"
+            "画像で固定される服装説明は最小限にし、動きと変化に集中する。"
+        )
+    elif model_type == "ltx23":
+        schema = '{"sections": {"positive": "...", "negative": "blurry, low quality, still frame, watermark, text"}}'
+        guide = "LTX-2.3 形式。`positive` は英語で動き・フレーミング・ライティング・カメラ安定性・音を描写。"
+    else:
+        schema = '{"raw_prompt": "..."}'
+        guide = "英語で簡潔かつ再現性の高い動画生成プロンプト（動き・カメラ・ライティング・質感）を記述。"
+
+    return (
+        f"You are analyzing {num_frames} chronological keyframes extracted from a {dur_str}-second video.\n"
+        "Infer the motion, posture transitions, camera work, lighting, and atmosphere across the sequence.\n"
+        f"Format requirement: {guide}\n"
+        f"Return ONLY valid JSON matching this schema (no markdown fences, no extra commentary):\n{schema}"
+    )
+
+
+def _parse_json_from_llm_text(text: str) -> dict[str, Any]:
+    cleaned = (text or "").strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(r"\s*```$", "", cleaned)
+    try:
+        obj = json.loads(cleaned)
+        if isinstance(obj, dict):
+            return obj
+    except json.JSONDecodeError:
+        pass
+    m = re.search(r"\{.*\}", cleaned, flags=re.DOTALL)
+    if m:
+        obj = json.loads(m.group(0))
+        if isinstance(obj, dict):
+            return obj
+    return {"raw_prompt": cleaned}
+
+
+def call_ollama_vision(
+    frame_paths: list[Path],
+    prompt: str,
+    *,
+    model: str = DEFAULT_VISION_MODEL,
+    ollama_url: str = DEFAULT_OLLAMA_URL,
+    think: bool = False,
+    timeout_sec: int = 120,
+) -> str:
+    """ローカル Ollama `/api/chat` にキーフレーム画像配列を送って応答テキストを返す。"""
+    base_url = _validate_local_ollama_url(ollama_url)
+    images_b64 = [base64.b64encode(p.read_bytes()).decode("ascii") for p in frame_paths]
+    payload: dict[str, Any] = {
+        "model": model.strip() or DEFAULT_VISION_MODEL,
+        "stream": False,
+        "think": bool(think),
+        "messages": [
+            {
+                "role": "user",
+                "content": prompt,
+                "images": images_b64,
+            }
+        ],
+    }
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        f"{base_url}/api/chat",
+        data=data,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+    except HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")[:400]
+        raise RuntimeError(f"Ollama HTTP {exc.code}: {detail}") from exc
+    except (URLError, TimeoutError, OSError) as exc:
+        raise RuntimeError(f"Ollama 接続エラー: {exc}") from exc
+
+    parsed = json.loads(raw)
+    message = parsed.get("message") if isinstance(parsed, dict) else None
+    content = message.get("content") if isinstance(message, dict) else None
+    if not isinstance(content, str) or not content.strip():
+        raise RuntimeError("Ollama から有効なテキスト応答が返りませんでした。")
+    return content
+
+
+def analyze_video_file(
+    video_path: Path,
+    *,
+    model_type: str = "minimax_h3_i2v",
+    ollama_model: str = DEFAULT_VISION_MODEL,
+    ollama_url: str = DEFAULT_OLLAMA_URL,
+    num_frames: int = 5,
+    max_side: int = 640,
+    think: bool = False,
+    extractor: Any = extract_video_keyframes,
+    vision_caller: Any = call_ollama_vision,
+) -> dict[str, Any]:
+    """動画ファイルからキーフレーム抽出＋ローカル Ollama VLM で構造化プロンプトを生成する。"""
+    t0 = time.monotonic()
+    with tempfile.TemporaryDirectory(prefix="vps_frames_") as tmp_dir:
+        frames, duration_sec = extractor(
+            video_path,
+            Path(tmp_dir),
+            num_frames=num_frames,
+            max_side=max_side,
+        )
+        t1 = time.monotonic()
+        prompt = build_video_analysis_prompt(model_type, duration_sec, len(frames))
+        response_text = vision_caller(
+            frames,
+            prompt,
+            model=ollama_model,
+            ollama_url=ollama_url,
+            think=think,
+        )
+        t2 = time.monotonic()
+
+    parsed = _parse_json_from_llm_text(response_text)
+    sections = parsed.get("sections") if isinstance(parsed.get("sections"), dict) else None
+    raw_prompt = parsed.get("raw_prompt") if isinstance(parsed.get("raw_prompt"), str) else ""
+    return {
+        "model_type": model_type,
+        "ollama_model": ollama_model,
+        "duration_sec": duration_sec,
+        "frame_count": len(frames),
+        "extract_sec": round(t1 - t0, 2),
+        "inference_sec": round(t2 - t1, 2),
+        "elapsed_sec": round(t2 - t0, 2),
+        "sections": sections,
+        "raw_prompt": raw_prompt if sections is None else "",
+        "raw_response": response_text[:2000],
+    }
+
 
 class LocalServerHandler(BaseHTTPRequestHandler):
     """Video Prompt Manager ローカル API ハンドラ。"""
@@ -1125,11 +1413,12 @@ class LocalServerHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def _read_json_body(self) -> dict[str, Any]:
+    def _read_json_body(self, max_bytes: int = 10 * 1024 * 1024) -> dict[str, Any]:
         raw_len = self.headers.get("Content-Length", "0")
         length = int(raw_len)
-        if length <= 0 or length > 10 * 1024 * 1024:
-            raise ValueError("リクエストボディが空、または上限 (10MB) を超えています。")
+        if length <= 0 or length > max_bytes:
+            limit_mb = max_bytes // (1024 * 1024)
+            raise ValueError(f"リクエストボディが空、または上限 ({limit_mb}MB) を超えています。")
         raw = self.rfile.read(length)
         data = json.loads(raw.decode("utf-8"))
         if not isinstance(data, dict):
@@ -1217,10 +1506,53 @@ class LocalServerHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802
         parsed = urlparse(self.path)
+        max_bytes = _MAX_VIDEO_UPLOAD_BYTES if parsed.path == "/api/video/analyze" else 10 * 1024 * 1024
         try:
-            body = self._read_json_body()
+            body = self._read_json_body(max_bytes=max_bytes)
         except (ValueError, json.JSONDecodeError) as exc:
             self._send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
+            return
+
+        if parsed.path == "/api/video/analyze":
+            raw_b64 = body.get("video_base64")
+            if not isinstance(raw_b64, str) or not raw_b64.strip():
+                self._send_json({"ok": False, "error": "video_base64 を指定してください。"}, HTTPStatus.BAD_REQUEST)
+                return
+            filename = str(body.get("filename") or "input.mp4")
+            suffix = Path(filename).suffix.lower()
+            if suffix not in {".mp4", ".webm", ".mov", ".mkv"}:
+                suffix = ".mp4"
+            model_type = str(body.get("model_type") or "minimax_h3_i2v").strip()
+            ollama_model = str(body.get("ollama_model") or DEFAULT_VISION_MODEL).strip()
+            ollama_url = str(body.get("ollama_url") or DEFAULT_OLLAMA_URL).strip()
+            num_frames = int(body.get("num_frames") or 5)
+            max_side = int(body.get("max_side") or 640)
+            think = bool(body.get("think", False))
+            try:
+                _validate_local_ollama_url(ollama_url)
+                b64_payload = raw_b64.split(",", 1)[1] if "," in raw_b64[:80] else raw_b64
+                video_bytes = base64.b64decode(b64_payload, validate=False)
+                if not video_bytes:
+                    raise ValueError("動画データが空です。")
+                with tempfile.TemporaryDirectory(prefix="vps_video_") as tmp_dir:
+                    video_path = Path(tmp_dir) / f"input{suffix}"
+                    video_path.write_bytes(video_bytes)
+                    result = analyze_video_file(
+                        video_path,
+                        model_type=model_type,
+                        ollama_model=ollama_model,
+                        ollama_url=ollama_url,
+                        num_frames=num_frames,
+                        max_side=max_side,
+                        think=think,
+                    )
+            except ValueError as exc:
+                self._send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                return
+            except RuntimeError as exc:
+                self._send_json({"ok": False, "error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
+                return
+            self._send_json({"ok": True, **result})
             return
 
         # --- キュー API（runner_dir 不要または任意） ---
