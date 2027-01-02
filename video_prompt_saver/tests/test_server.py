@@ -391,6 +391,59 @@ class VideoPromptSaverServerTest(unittest.TestCase):
             self.assertEqual(st["round"], 3)
             self.assertEqual(st["last_message"], "L4 を確保中 (round 3)")
 
+    def test_video_analysis_prompt_and_json_parser(self) -> None:
+        p_i2v = server.build_video_analysis_prompt("minimax_h3_i2v", 6.5, 5)
+        self.assertIn("integrated_multimodal_description", p_i2v)
+        p_ref = server.build_video_analysis_prompt("minimax_h3_ref2va", 8.0, 6)
+        self.assertIn("detailed_description", p_ref)
+        p_ltx = server.build_video_analysis_prompt("ltx23", 5.0, 4)
+        self.assertIn("positive", p_ltx)
+
+        parsed = server._parse_json_from_llm_text('```json\n{"sections": {"positive": "dancer moving"}}\n```')
+        self.assertEqual(parsed["sections"]["positive"], "dancer moving")
+        fallback = server._parse_json_from_llm_text("plain text description")
+        self.assertEqual(fallback["raw_prompt"], "plain text description")
+
+        with self.assertRaises(ValueError):
+            server._validate_local_ollama_url("https://example.com:11434")
+
+    def test_analyze_video_file_returns_structured_sections(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            video = Path(tmp) / "sample.mp4"
+            video.write_bytes(b"fake")
+
+            def _fake_extractor(_vp: Path, out_dir: Path, **_kw: object) -> tuple[list[Path], float]:
+                f1 = out_dir / "f1.jpg"
+                f2 = out_dir / "f2.jpg"
+                f1.write_bytes(b"jpg1")
+                f2.write_bytes(b"jpg2")
+                return [f1, f2], 5.2
+
+            def _fake_vision(_frames: list[Path], _prompt: str, **_kw: object) -> str:
+                return json.dumps(
+                    {
+                        "sections": {
+                            "alignment": "For the target video, at 0.00 seconds, <Picture 1> is fully referenced.",
+                            "integrated_multimodal_description": "[Shot 1] (00:00.000-00:05.200) Smooth dance motion.",
+                            "overall_soundscape": "Soft ambient music.",
+                            "non_diegetic_music": "N/A",
+                        }
+                    }
+                )
+
+            result = server.analyze_video_file(
+                video,
+                model_type="minimax_h3_i2v",
+                ollama_model="qwen3.5:4b",
+                num_frames=2,
+                extractor=_fake_extractor,
+                vision_caller=_fake_vision,
+            )
+            self.assertEqual(result["frame_count"], 2)
+            self.assertEqual(result["duration_sec"], 5.2)
+            self.assertIn("integrated_multimodal_description", result["sections"])
+            self.assertEqual(result["raw_prompt"], "")
+
 
 if __name__ == "__main__":
     unittest.main()
